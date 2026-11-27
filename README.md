@@ -55,8 +55,15 @@ Not created yet. Build it through UTM's **New VM wizard**, not a hand-written bu
 ## Run the guest check first
 
 ```bash
-sudo ./bin/kali-wifi-passthrough-check.sh --ssid LAB_WIFI_ROUTER --target
+sudo ./bin/kali-wifi-passthrough-check.sh --ssid LAB_WIFI_ROUTER --target --out captures
 ```
+
+`--out` defaults to the cwd; point it at `captures/` so nothing credential-shaped lands
+somewhere else. The script runs as root, so it writes owner-only (mode 0600, `umask 077`),
+creates each file exclusively (an existing file or symlink is never clobbered or followed),
+and `chown`s the result back to your sudo user so you can read it without root. If a save
+is refused for any reason it retains the temp dir and prints the path rather than silently
+discarding the capture.
 
 Stages: device crossed → driver bound → firmware present/no load errors → monitor
 capability → RX → `aireplay-ng -9` injection → optional 60 s PMKID capture converted

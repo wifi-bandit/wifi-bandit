@@ -12,38 +12,73 @@
 #   Stage 8   : end-to-end proof, only with --target
 #
 # Usage:
-#   sudo ./kali-wifi-passthrough-check.sh [--iface wlan0] [--ssid LAB_WIFI_ROUTER] [--target]
+#   sudo ./kali-wifi-passthrough-check.sh [--iface wlan0] [--ssid LAB_WIFI_ROUTER]
+#                                         [--target] [--out DIR]
 #
 #   --target   after the pass/fail stages, resolve the SSID's BSSID, capture a PMKID
 #              for 60 s and convert it for hashcat. Needs the AP to be your own.
+#   --out DIR  where the capture + hash are saved (default: current directory).
+#
+# Handling: everything written here is raw 802.11 frames or a crackable PMKID, and the
+# script runs as root. Output is created owner-only (umask 077, mode 0600) and
+# exclusively (O_EXCL semantics, so an existing file or a symlink is never followed or
+# clobbered), then chowned to the invoking sudo user. A captured PMKID cracks offline
+# indefinitely - keep --out inside ~/wifi-pentest/captures (gitignored) and delete it
+# when the engagement ends. Rotating the PSK does invalidate any earlier capture.
 #
 # Verdict meanings:
 #   PARTIAL = capture will work, injection will not. PMKID/handshake capture from the
 #             air is still possible; forced deauths are not. Adjust the plan, don't
 #             debug the VM forever.
 set -u
+umask 077   # every artifact this script creates is credential-adjacent
 
-IFACE=""; SSID=""; DO_TARGET=0; MON=""; MON_MADE_BY_US=0
+IFACE=""; SSID=""; DO_TARGET=0; MON=""; MON_MADE_BY_US=0; KEEP=0; OUTDIR="$PWD"
 while [ $# -gt 0 ]; do
   case "$1" in
     --iface)  IFACE="${2:-}"; shift 2 ;;
     --ssid)   SSID="${2:-}"; shift 2 ;;
     --target) DO_TARGET=1; shift ;;
-    -h|--help) sed -n '2,26p' "$0"; exit 0 ;;
+    --out)    OUTDIR="${2:-}"; shift 2 ;;
+    -h|--help) sed -n '2,35p' "$0"; exit 0 ;;
     *) echo "unknown arg: $1" >&2; exit 2 ;;
   esac
 done
 
-WORK="$(mktemp -d)"; RC=0
+WORK="$(mktemp -d)"; RC=0; SAVED=""
 P=0; F=0; W=0
 ok()   { printf '[PASS] %s\n' "$*"; P=$((P+1)); }
 bad()  { printf '[FAIL] %s\n' "$*"; F=$((F+1)); RC=1; }
 warn() { printf '[WARN] %s\n' "$*"; W=$((W+1)); }
 note() { printf '       %s\n' "$*"; }
 head_() { printf '\n--- %s\n' "$*"; }
+# Save a capture/hash out of the private temp dir. Never follows or clobbers an
+# existing path, never lands world-readable, and never depends on a predictable name.
+save_out() {
+  src="$1"; pfx="$2"; sfx="$3"; SAVED=""
+  [ -s "$src" ] || { note "nothing to save from $src"; return 1; }
+  if [ ! -d "$OUTDIR" ]; then
+    warn "output dir '$OUTDIR' is not a directory - keeping temp dir so the capture survives"
+    KEEP=1; return 1
+  fi
+  out="$OUTDIR/$pfx.$(date -u +%Y%m%dT%H%M%SZ).$sfx"
+  # set -C makes the open O_EXCL: fails on an existing file AND on a symlink.
+  if ! ( set -C; cat "$src" > "$out" ) 2>/dev/null; then
+    warn "could not create '$out' exclusively (exists, symlink, or unwritable) - keeping temp dir"
+    KEEP=1; return 1
+  fi
+  [ -n "${SUDO_UID:-}" ] && chown "$SUDO_UID:${SUDO_GID:-$SUDO_UID}" "$out" 2>/dev/null
+  SAVED="$out"
+  note "saved $out  ($(ls -l "$out" 2>/dev/null | awk '{print $1}'))"
+  return 0
+}
 cleanup() {
   [ "$MON_MADE_BY_US" = 1 ] && [ -n "$MON" ] && iw dev "$MON" del >/dev/null 2>&1
-  rm -rf "$WORK"
+  if [ "$KEEP" = 1 ]; then
+    printf '\n[KEEP] captures retained here (mode 0700, root-owned): %s\n' "$WORK"
+  else
+    rm -rf "$WORK"
+  fi
 }
 trap cleanup EXIT
 
@@ -200,12 +235,17 @@ if [ "$DO_TARGET" = 1 ] && [ -n "$SSID" ]; then
     timeout 60 hcxdumptool -i "$MON" --bssid="$BSSID" -c 1 -o "$WORK/pmkid.pcapng" >/dev/null 2>&1
     if [ -s "$WORK/pmkid.pcapng" ] && hcxpcapngtool -o "$WORK/hash.22000" "$WORK/pmkid.pcapng" >/dev/null 2>&1; then
       if grep -q "PMKID" "$WORK/hash.22000" 2>/dev/null; then
-        ok "PMKID captured - copy $WORK/hash.22000 out and crack with:
-               hashcat -m 22000 -a 0 hash.22000 rockyou.txt -r best64.rule"
-        cp "$WORK/hash.22000" ./wifi-hash.22000 2>/dev/null && note "saved to ./wifi-hash.22000"
+        ok "PMKID captured"
+        save_out "$WORK/pmkid.pcapng" pmkid pcapng
+        save_out "$WORK/hash.22000" hash 22000
+        if [ -n "$SAVED" ]; then
+          note "crack it offline (the M5 host is faster - Metal backend):"
+          note "  hashcat -m 22000 -a 0 '$SAVED' /usr/share/wordlists/rockyou.txt -r /usr/share/hashcat/rules/best64.rule"
+        fi
       else
         warn "pcap written but no PMKID inside yet (router only emits it during an
               authentication attempt) - capture a handshake instead, or re-run longer"
+        save_out "$WORK/pmkid.pcapng" pmkid-nokey pcapng
       fi
     else
       bad "hcxdumptool produced nothing"
