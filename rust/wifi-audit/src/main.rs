@@ -93,43 +93,143 @@ pub fn classify_akm(col: &str) -> Akm {
     }
 }
 
-/// Does tshark's decoded RSN AKM suite list confirm SAE? Field values look like
-/// "00-0f-ac:8" (SAE), "00-0f-ac:9" (FT-SAE), "00-0f-ac:2" (PSK), "00-0f-ac:4" (FT-PSK).
-/// The suite numbers are from IEEE 802.11-2020 Table 9-170 - the same decoder-not-memory
-/// rule that caught the inverted PMF bits. Returns (has_psk, has_sae).
-pub fn akm_suites_from_tshark(suites: &str) -> (bool, bool) {
-    let mut psk = false;
-    let mut sae = false;
-    for tok in suites.split(|c| c == ',' || c == ' ' || c == ';') {
-        let t = tok.trim().to_ascii_lowercase();
-        // tshark renders "00-0f-ac:8 (SAE)" - read the leading digits after the last ':',
-        // tolerating the bare "00-0f-ac:8" and the annotated form across versions.
-        if let Some(idx) = t.rfind(':') {
-            let digits: String = t[idx + 1..].chars().take_while(|c| c.is_ascii_digit()).collect();
-            match digits.as_str() {
-                "2" | "4" | "6" => psk = true,
-                "8" | "9" | "24" => sae = true,
-                _ => {}
-            }
-        }
-    }
-    (psk, sae)
+/// One decoded RSN AKM suite list. `unknown` means a suite selector we could not place in
+/// the table was seen - which is NEVER treated as "not SAE", because inferring absence from a
+/// number we do not understand is the exact fail-open the PMF-bit inversion taught us.
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+pub struct Suites {
+    pub psk: bool,
+    pub sae: bool,
+    pub eap: bool,
+    pub owe: bool,
+    pub unknown: bool,
 }
 
-/// Merge the airodump column with the tshark-decoded RSN suites. The decoder wins when
-/// it produced anything, because it is reading the actual IE rather than airodump's
-/// rendered column; the CSV classifier is the fallback when tshark is absent or empty.
-pub fn resolve_akm(csv_col: &str, tshark_suites: &str) -> Akm {
-    let (p, s) = akm_suites_from_tshark(tshark_suites);
-    if p || s {
-        return match (p, s) {
-            (true, true) => Akm::Transition,
-            (false, true) => Akm::Sae,
-            (true, false) => Akm::PsK,
-            (false, false) => Akm::Unknown,
+/// Parse tshark's `wlan.rsn.akm.suite` value ("00-0f-ac:8", possibly a comma-separated list,
+/// possibly annotated like "00-0f-ac:8 (SAE)"). Selector numbers are IEEE 802.11-2020
+/// Table 9-170 (OUI 00-0F-AC). An unlisted number sets `unknown` rather than being ignored,
+/// so a future SAE variant can never silently read as "WPA2, go crack it".
+pub fn akm_suites(suites: &str) -> Suites {
+    let mut s = Suites::default();
+    for tok in suites.split(|c| c == ',' || c == ' ' || c == ';' || c == '/' || c == '\t') {
+        let t = tok.trim().to_ascii_lowercase();
+        let idx = match t.rfind(':') {
+            Some(i) => i,
+            None => continue, // not an OUI:selector token (e.g. a bare "(SAE)" annotation)
         };
+        let digits: String = t[idx + 1..].chars().take_while(|c| c.is_ascii_digit()).collect();
+        if digits.is_empty() {
+            continue;
+        }
+        match digits.as_str() {
+            "2" | "4" | "6" | "19" | "20" => s.psk = true, // PSK, FT-PSK, PSK-SHA256/384, FT-PSK-SHA256
+            "8" | "9" | "24" | "25" => s.sae = true,        // SAE, FT-SAE, SAE group-dependent (SHA-384)
+            "18" => s.owe = true,                           // Opportunistic Wireless Encryption
+            "1" | "3" | "7" | "10" | "11" | "12" | "13" | "14" | "15" | "16" | "17" | "22" | "23" => {
+                s.eap = true // 802.1X family, FT variants, Suite-B
+            }
+            _ => s.unknown = true, // anything not confidently placed -> unknown, NOT "no SAE"
+        }
     }
-    classify_akm(csv_col)
+    s
+}
+
+/// Fold a decoded suite set into a posture. Order is deliberately conservative: SAE always
+/// outranks an unrecognised suite, and PSK is only asserted when nothing unrecognised was
+/// present that could have been an unlisted SAE variant.
+pub fn suites_to_akm(s: Suites) -> Akm {
+    if s.sae && s.psk {
+        Akm::Transition
+    } else if s.sae {
+        Akm::Sae
+    } else if s.psk {
+        if s.unknown {
+            Akm::Unknown
+        } else {
+            Akm::PsK
+        }
+    } else if s.unknown {
+        Akm::Unknown
+    } else if s.eap {
+        Akm::Eap
+    } else if s.owe {
+        Akm::Open
+    } else {
+        Akm::Unknown
+    }
+}
+
+/// AKM posture plus, when it cannot be trusted, the reason.
+#[derive(Clone, PartialEq, Debug)]
+pub enum Akd {
+    Confident(Akm),
+    /// fallback posture (may be Unknown) + why the verdict is UNVERIFIED
+    Unverified(Akm, String),
+}
+
+impl Akd {
+    fn akm(&self) -> Akm {
+        match self {
+            Akd::Confident(a) => *a,
+            Akd::Unverified(a, _) => *a,
+        }
+    }
+}
+
+/// Decide the AKM from the airodump column AND every RSN AKM decode in the window.
+///
+/// This replaces the earlier `resolve_akm`, which let a SINGLE frame's decode override the
+/// survey unconditionally - a fail-open: one spoofed beacon carrying the target's MAC could
+/// flip the posture. Now:
+///   * a failed tshark pass is LOUD (Unverified), not a silent CSV fallback, so the
+///     cross-check cannot dead-code itself into looking like it ran (the no-op-control trap);
+///   * all captured frames must agree with each other;
+///   * the agreed decode must also agree with airodump's column; a contradiction is reported
+///     as a possible rogue/spoofed BSSID and goes UNVERIFIED rather than picking a winner.
+pub fn akm_check(csv_col: &str, rsn_lines: &[&str], decoder_failed: bool, decoder_err: &str) -> Akd {
+    let csv = classify_akm(csv_col);
+
+    if decoder_failed {
+        return Akd::Unverified(Akm::Unknown, format!("RSN AKM decode failed (tshark: {})", sanitize(decoder_err)));
+    }
+
+    let mut acc: Option<Akm> = None;
+    let mut conflict = false;
+    let mut seen = false;
+    for line in rsn_lines {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let suites = akm_suites(line);
+        if suites == Suites::default() {
+            continue; // frame carried no parseable AKM (e.g. a probe with no RSN IE)
+        }
+        seen = true;
+        let a = suites_to_akm(suites);
+        match acc {
+            None => acc = Some(a),
+            Some(p) if p != a => conflict = true,
+            Some(_) => {}
+        }
+    }
+
+    if conflict {
+        return Akd::Unverified(Akm::Unknown, "RSN AKM frames disagree across beacons/probes - possible spoofed or rogue BSSID".into());
+    }
+    match acc {
+        Some(a) => {
+            // frames agree internally; now check them against the airodump column
+            if csv != Akm::Unknown && csv != a {
+                Akd::Unverified(Akm::Unknown, format!("airodump column ({:?}) contradicts the RSN IE ({:?}) - refusing to pick a winner", csv, a))
+            } else {
+                Akd::Confident(a)
+            }
+        }
+        // RSN decode ran clean but this BSSID never advertised a parseable RSN AKM in the
+        // window: fall back to the column, but flag that the cross-check saw nothing to confirm
+        None if seen => Akd::Unverified(Akm::Unknown, "captured RSN AKM frames were all unrecognised".into()),
+        None => Akd::Unverified(csv, "no RSN AKM IE captured in the window - posture from the airodump column only".into()),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -715,23 +815,34 @@ struct Verdict { name: &'static str, state: State, why: String }
 /// `ok: ap.akm != "SAE"`, so an EMPTY akm - no row, a rejected row, an unrecognised
 /// column - produced "yes": absence of evidence became permission to attack. Unknown
 /// is now its own state and the verdicts that depend on it refuse to guess.
-fn build_verdict(ap: &Ap, wps: &str, mfpr: &str, tshark_akm: &str) -> Vec<Verdict> {
-    let akm = resolve_akm(&ap.raw_akm, tshark_akm);
+/// `akm_note` carries the reason a posture is UNVERIFIED (single-frame conflict, failed
+/// decoder, column/IE disagreement). When present, BOTH AKM-gated verdicts are forced closed:
+/// an unauthenticated, air-borne input that we could not confirm must never authorise an
+/// attack - the exact fail-open class this whole file has been eliminating.
+fn build_verdict(wps: &str, mfpr: &str, akm: Akm, akm_note: Option<&str>) -> Vec<Verdict> {
     let mut v = Vec::new();
+    let unverified = akm_note.map(|s| s.to_string());
     v.push(Verdict {
         name: "PMKID capture (no deauth)",
-        state: match akm {
-            Akm::PsK | Akm::Transition => State::Yes,
-            Akm::Sae | Akm::Eap | Akm::Open => State::No,
-            Akm::Unknown => State::Unknown,
+        state: if unverified.is_some() {
+            State::Unknown
+        } else {
+            match akm {
+                Akm::PsK | Akm::Transition => State::Yes,
+                Akm::Sae | Akm::Eap | Akm::Open => State::No,
+                Akm::Unknown => State::Unknown,
+            }
         },
-        why: match akm {
-            Akm::PsK => "WPA2-PSK: PMKID may be offered; M12E2 pairs are captured either way".into(),
-            Akm::Transition => "WPA2/WPA3 transition: the PSK half still carries PMKID".into(),
-            Akm::Sae => "WPA3-SAE only: no PMKID in the handshake, offline capture impossible".into(),
-            Akm::Eap => "802.1X/enterprise: there is no shared PSK to recover this way".into(),
-            Akm::Open => "open network: nothing to crack".into(),
-            Akm::Unknown => "AKM unverified - not offering an attack on the assumption that this is WPA2".into(),
+        why: match &unverified {
+            Some(n) => n.clone(),
+            None => match akm {
+                Akm::PsK => "WPA2-PSK: PMKID may be offered; M12E2 pairs are captured either way".into(),
+                Akm::Transition => "WPA2/WPA3 transition: the PSK half still carries PMKID".into(),
+                Akm::Sae => "WPA3-SAE only: no PMKID in the handshake, offline capture impossible".into(),
+                Akm::Eap => "802.1X/enterprise: there is no shared PSK to recover this way".into(),
+                Akm::Open => "open network: nothing to crack".into(),
+                Akm::Unknown => "AKM unverified - not offering an attack on the assumption that this is WPA2".into(),
+            },
         },
     });
     // Transition mode is its own finding: SAE is offered, so the AP is WPA3-capable, but the
@@ -739,20 +850,25 @@ fn build_verdict(ap: &Ap, wps: &str, mfpr: &str, tshark_akm: &str) -> Vec<Verdic
     // A pure-WPA3 AP scores No here, which is the whole point of running WPA3-only.
     v.push(Verdict {
         name: "WPA3 downgrade / transition exposed",
-        state: match akm {
-            Akm::Transition => State::Yes,
-            Akm::Sae => State::No,
-            Akm::PsK => State::No,
-            Akm::Eap | Akm::Open => State::No,
-            Akm::Unknown => State::Unknown,
+        state: if unverified.is_some() {
+            State::Unknown
+        } else {
+            match akm {
+                Akm::Transition => State::Yes,
+                Akm::Sae | Akm::PsK | Akm::Eap | Akm::Open => State::No,
+                Akm::Unknown => State::Unknown,
+            }
         },
-        why: match akm {
-            Akm::Transition => "PSK+SAE advertised together: a rogue AP can force the WPA2 path".into(),
-            Akm::Sae => "SAE only: no WPA2 fallback offered - WPA3-only is doing its job".into(),
-            Akm::PsK => "no WPA3 offered, so nothing to downgrade from".into(),
-            Akm::Eap => "enterprise: not a PSK network".into(),
-            Akm::Open => "open network".into(),
-            Akm::Unknown => "AKM unverified".into(),
+        why: match &unverified {
+            Some(n) => n.clone(),
+            None => match akm {
+                Akm::Transition => "PSK+SAE advertised together: a rogue AP can force the WPA2 path".into(),
+                Akm::Sae => "SAE only: no WPA2 fallback offered - WPA3-only is doing its job".into(),
+                Akm::PsK => "no WPA3 offered, so nothing to downgrade from".into(),
+                Akm::Eap => "enterprise: not a PSK network".into(),
+                Akm::Open => "open network".into(),
+                Akm::Unknown => "AKM unverified".into(),
+            },
         },
     });
     v.push(Verdict {
@@ -1115,14 +1231,22 @@ fn main() {
     println!("WPS       : {wps}");
 
     let (mut mfpc, mut mfpr) = ("unknown".to_string(), "unknown".to_string());
-    let mut akm_raw = String::new();
-    if which("tshark") {
+    let have_tshark = which("tshark");
+    let mut rsn_akm: Vec<String> = Vec::new();
+    let mut akm_decoder_failed = false;
+    let mut akm_err = String::new();
+    if have_tshark {
         let filt = format!("wlan.bssid == {target} && (wlan.fc.type_subtype==8 || wlan.fc.type_subtype==5)");
-        // Separate short read for the RSN AKM suite list. Done as its own tshark pass so it
-        // cannot disturb the tabular capabilities parse above; a wrong field name or no SAE
-        // IE just yields an empty string and the verdict falls back to the airodump column.
-        let (ao, _) = run("tshark", &["-i", &mon, "-Y", &filt, "-T", "fields", "-e", "wlan.rsn.akm.suite"], 15);
-        akm_raw = ao.lines().next().unwrap_or("").to_string();
+        // RSN AKM suite list - KEEP EVERY CAPTURED FRAME, not just the first. One unauthenticated
+        // beacon carrying the target MAC must not decide the posture (fail-open class). stderr is
+        // captured so a wrong field name / tshark error becomes a LOUD UNVERIFIED instead of
+        // silently trusting the airodump column. If this keeps failing, confirm the field on the
+        // box with:  tshark -G fields | grep -i 'rsn.*akm'   (the exact short name varies).
+        let (ao, ae) = run("tshark", &["-i", &mon, "-Y", &filt, "-T", "fields", "-e", "wlan.rsn.akm.suite"], 15);
+        rsn_akm = ao.lines().map(|l| l.to_string()).collect();
+        let any_parsed = rsn_akm.iter().any(|l| akm_suites(l) != Suites::default());
+        akm_decoder_failed = !any_parsed && !ae.trim().is_empty();
+        akm_err = ae;
         let (o, _) = run("tshark", &["-i", &mon, "-Y", &filt, "-T", "fields", "-e", "wlan.rsn.capabilities"], 20);
         if let Some(tok) = o.lines().next().and_then(|l| l.split(',').next()) {
             if let Some(hex) = tok.strip_prefix("0x") {
@@ -1144,15 +1268,31 @@ fn main() {
 
     // resolved posture: tshark's RSN decode wins when it produced suites, else the airodump
     // column. Printed sanitized (raw_akm/akm_raw are beacon bytes) so transition mode is visible.
-    let akm = resolve_akm(&ap.raw_akm, &akm_raw);
-    println!("AKM       : {:?}  (rsn={:?} col={:?})", akm, sanitize(&akm_raw), sanitize(&ap.raw_akm));
-    if akm == Akm::Transition {
+    // Decide AKM from the airodump column AND consensus across every RSN frame in the window.
+    // No tshark means no cross-check to run, so the survey-aggregated column stands on its own;
+    // a failed tshark pass or a contradicting frame makes the verdict LOUD and UNVERIFIED.
+    let akmverdict = if have_tshark {
+        let rs: Vec<&str> = rsn_akm.iter().map(|s| s.as_str()).collect();
+        akm_check(&ap.raw_akm, &rs, akm_decoder_failed, &akm_err)
+    } else {
+        Akd::Confident(classify_akm(&ap.raw_akm))
+    };
+    let akm = akmverdict.akm();
+    let akm_note = match &akmverdict {
+        Akd::Unverified(_, n) => Some(n.as_str()),
+        Akd::Confident(_) => None,
+    };
+    match akm_note {
+        Some(n) => println!("AKM       : {:?}  \x1b[1m[UNVERIFIED: {}]\x1b[0m", akm, sanitize(n)),
+        None => println!("AKM       : {:?}  (col={})", akm, sanitize(if ap.raw_akm.is_empty() { "?" } else { &ap.raw_akm })),
+    }
+    if akm == Akm::Transition && akm_note.is_none() {
         println!("       \x1b[1mWPA3 is offered, but so is WPA2\x1b[0m - the PSK fallback is what makes");
         println!("       this offline-crackable and downgradeable by a rogue AP. WPA3-only would not be.");
     }
 
     println!("\n\x1b[1m5. what is actually possible here\x1b[0m");
-    let verdicts = build_verdict(&ap, &wps, &mfpr, &akm_raw);
+    let verdicts = build_verdict(&wps, &mfpr, akm, akm_note);
     print_verdict(&verdicts);
 
     println!("\n\x1b[1m6. choose\x1b[0m");
@@ -1308,61 +1448,65 @@ mod tests {
 
     #[test]
     fn an_unverified_akm_does_not_authorise_pmkid() {
-        // the fail-open this replaced: `ok: ap.akm != "SAE"` returned true for an empty
-        // or rejected row, so no data at all produced a permission to attack
-        let ap = Ap {
-            bssid: "02:00:5e:10:00:a1".into(), channel: 1, privacy: "unknown".into(),
-            cipher: "unknown".into(), akm: "unknown".into(), raw_akm: "unknown".into(),
-            signal: None, essid: "unknown".into(),
-        };
-        let v = build_verdict(&ap, "no", "unknown", "");
+        let v = build_verdict("no", "unknown", Akm::Unknown, None);
         assert_eq!(v[0].state, State::Unknown, "PMKID must not be offered on an unknown AKM");
         assert_eq!(v[1].state, State::Unknown, "downgrade unverified on unknown AKM");
         assert_eq!(v[2].state, State::Unknown, "deauth must not be promised on unknown PMF");
-        let wpa2 = Ap { privacy: "WPA2".into(), akm: "PSK".into(), raw_akm: "PSK".into(), ..ap };
-        let v2 = build_verdict(&wpa2, "no", "no", "");
+        // the reviewer's fail-open: even a PsK posture, when flagged unverified by the
+        // cross-check, must NOT authorise the attack.
+        let vu = build_verdict("no", "no", Akm::PsK, Some("single spoofed frame"));
+        assert_eq!(vu[0].state, State::Unknown, "an UNVERIFIED PsK must not enable PMKID");
+        assert_eq!(vu[1].state, State::Unknown, "an UNVERIFIED PsK must not enable the downgrade row");
+        let v2 = build_verdict("no", "no", Akm::PsK, None);
         assert_eq!(v2[0].state, State::Yes);
         assert_eq!(v2[1].state, State::No, "pure WPA2 has no WPA3 to downgrade from");
         assert_eq!(v2[2].state, State::Yes);
     }
 
     #[test]
-    fn transition_mode_is_detected_and_flagged() {
-        // The collapse bug: "PSK/SAE" used to become "PSK", so a WPA3-transition AP looked
-        // like plain WPA2 and nothing warned that it was downgradeable.
+    fn classify_akm_keeps_transition_and_refuses_the_empty() {
         assert_eq!(classify_akm("PSK/SAE"), Akm::Transition);
         assert_eq!(classify_akm("SAE"), Akm::Sae);
         assert_eq!(classify_akm("PSK"), Akm::PsK);
         assert_eq!(classify_akm("MGT"), Akm::Eap);
         assert_eq!(classify_akm(""), Akm::Unknown, "empty must not authorise anything");
-        // a compound column still parses through the fixed_token path for the single-suite
-        // field, but the classifier keeps BOTH halves via the raw column.
+        // airodump's single-suite field still collapses, but raw_akm keeps both halves
         let (aps, _) = parse_airodump_csv(&csv(&[&row("02:00:5E:10:00:A1", "19", "LAB_WIFI_ROUTER_2.4")]));
-        assert_eq!(aps[0].akm, "PSK", "fixed_token still collapses the single-suite field");
-        // and it must come from the AKM column only - an AP named "SAE/PSK" cannot set it
+        assert_eq!(aps[0].akm, "PSK");
         assert_eq!(classify_akm(&aps[0].raw_akm), Akm::PsK);
     }
 
     #[test]
-    fn tshark_rsn_suites_override_the_airodump_column() {
-        // the decoder, not the rendered column, is the authority - the PMF-bit lesson
-        assert_eq!(akm_suites_from_tshark("00-0f-ac:2, 00-0f-ac:8"), (true, true));
-        assert_eq!(akm_suites_from_tshark("00-0f-ac:8 (SAE)"), (false, true));
-        assert_eq!(akm_suites_from_tshark("00-0f-ac:2"), (true, false));
-        assert_eq!(akm_suites_from_tshark(""), (false, false));
-        // tshark says SAE-only even though the CSV column (wrongly) showed PSK -> Sae
-        assert_eq!(resolve_akm("PSK", "00-0f-ac:8"), Akm::Sae);
-        // empty tshark falls back to the CSV column
-        assert_eq!(resolve_akm("PSK/SAE", ""), Akm::Transition);
-        // and a transition AP's PMKID verdict must be Yes (the WPA2 half is crackable)
-        let ap = Ap {
-            bssid: "02:00:5e:10:00:a1".into(), channel: 1, privacy: "WPA2/WPA3".into(),
-            cipher: "CCMP".into(), akm: "PSK".into(), raw_akm: "PSK/SAE".into(),
-            signal: None, essid: "X".into(),
-        };
-        let v = build_verdict(&ap, "no", "no", "00-0f-ac:2, 00-0f-ac:8");
-        assert_eq!(v[0].state, State::Yes, "transition mode still permits PMKID via the PSK half");
-        assert_eq!(v[1].state, State::Yes, "transition mode must be reported as downgradeable");
+    fn suites_parse_the_ie_and_treat_unknown_conservatively() {
+        assert_eq!(suites_to_akm(akm_suites("00-0f-ac:2, 00-0f-ac:8")), Akm::Transition);
+        assert_eq!(suites_to_akm(akm_suites("00-0f-ac:8 (SAE)")), Akm::Sae);
+        // PSK-SHA384 (19/20) is PSK, SAE-SHA384 (24/25) is SAE
+        assert!(akm_suites("00-0f-ac:19").psk && akm_suites("00-0f-ac:20").psk);
+        assert!(akm_suites("00-0f-ac:24").sae && akm_suites("00-0f-ac:25").sae);
+        // an unlisted number next to PSK must NOT silently read as "WPA2, go crack it"
+        let s = akm_suites("00-0f-ac:2, 00-0f-ac:99");
+        assert!(s.psk && s.unknown);
+        assert_eq!(suites_to_akm(s), Akm::Unknown, "an unrecognised suite is never assumed benign");
+    }
+
+    #[test]
+    fn a_single_frame_cannot_flip_the_posture() {
+        // column says PSK, frames unanimously say SAE -> contradiction -> UNVERIFIED
+        assert!(matches!(akm_check("PSK", &["00-0f-ac:8", "00-0f-ac:8"], false, ""), Akd::Unverified(Akm::Unknown, _)),
+            "column-vs-IE contradiction must be unverified");
+        // frames disagree with EACH OTHER -> UNVERIFIED (rogue beaconing the same MAC)
+        assert!(matches!(akm_check("", &["00-0f-ac:2", "00-0f-ac:8"], false, ""), Akd::Unverified(Akm::Unknown, _)));
+        // decoder failed (bad field name / no permission) -> loud UNVERIFIED, never silent CSV trust
+        assert!(matches!(akm_check("PSK", &[], true, "Some fields aren't valid"), Akd::Unverified(Akm::Unknown, _)),
+            "a failed cross-check must not fall back to the column as if it ran");
+        // frames agree with the column -> Confident
+        assert_eq!(akm_check("PSK", &["00-0f-ac:2", "00-0f-ac:2"], false, ""), Akd::Confident(Akm::PsK));
+        let t = akm_check("PSK/SAE", &["00-0f-ac:2, 00-0f-ac:8"], false, "");
+        assert_eq!(t, Akd::Confident(Akm::Transition));
+        // and a confirmed-transition AP's verdict really is Yes/Yes
+        let v = build_verdict("no", "no", Akm::Transition, None);
+        assert_eq!(v[0].state, State::Yes, "transition still permits PMKID via the PSK half");
+        assert_eq!(v[1].state, State::Yes, "transition must be reported as downgradeable");
     }
 
     #[test]
