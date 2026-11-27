@@ -71,12 +71,43 @@ hdr()  { printf '\n\033[1m%s\033[0m\n' "$*"; }
 # BSSID(s) whose ESSID COLUMN equals the requested name exactly. Column 14, one leading
 # space and trailing fill stripped; no substring matching anywhere, because a neighbour
 # echoing your SSID prefix must never become your target.
+# The ESSID is NOT a comma-safe column: SSIDs may contain commas, and airodump does not
+# quote the field. So a hostile AP named  "LAB_WIFI_ROUTER_2.4,evil"  would put exactly
+# "LAB_WIFI_ROUTER_2.4" in the field this parser reads, and get pinned as YOUR target.
+# Reconstruct instead: re-join every field between the ESSID column and the trailing
+# Key column, strip airodump's single padding space, then take exactly ID-length bytes.
+# Trailing spaces inside ID-length are meaningful and are preserved.
 resolve_from_rows() {
-  awk -F, -v s="$1" '
+  awk -v want="$1" '
+    BEGIN { FS = "," }
     $1 == "AP" {
-      e = $15; sub(/^ /, "", e); sub(/ +$/, "", e)
-      if (e == s) print $2
+      line = $0; sub(/^AP,/, "", line)
+      n = split(line, f, ",")
+      if (n < 14) next
+      idlen = f[13] + 0
+      if (idlen < 1 || idlen > 32) next          # disagreeing ID-length: reject the row
+      ess = f[14]
+      if (n > 15) { for (i = 15; i <= n - 1; i++) ess = ess "," f[i] }
+      sub(/^ /, "", ess)
+      ess = substr(ess, 1, idlen)
+      if (ess == want) print f[1]
     }' "$2" | sort -u
+}
+# same reconstruction, for display
+essid_of_row() {
+  awk '
+    BEGIN { FS = "," }
+    $1 == "AP" {
+      line = $0; sub(/^AP,/, "", line)
+      n = split(line, f, ",")
+      if (n < 14) next
+      idlen = f[13] + 0
+      if (idlen < 1 || idlen > 32) next
+      ess = f[14]
+      if (n > 15) { for (i = 15; i <= n - 1; i++) ess = ess "," f[i] }
+      sub(/^ /, "", ess)
+      if (tolower(f[1]) == tolower(m)) { print substr(ess, 1, idlen); exit }
+    }' m="$1" "$2"
 }
 # rows are tagged "AP,"/"STA," by the section parser, so the ESSID column shifts by one
 build_rows() {
@@ -198,7 +229,10 @@ elif [ -n "$SSID" ]; then
     1) CAND="$(printf '%s\n' "$CAND" | head -1)"; say "resolved '$SSID' -> $CAND" ;;
     0) echo "
 No AP with ESSID exactly '$SSID' in this survey. Names seen:"
-       awk -F, '$1=="AP"{print "  " $2 "  " $15}' "$WORK/rows" | sed 's/  *$//'
+       awk 'BEGIN{FS=","} $1=="AP"{ line=$0; sub(/^AP,/,"",line); n=split(line,f,",")
+             if(n<14) next; id=f[13]+0; if(id<1||id>32) next; e=f[14]
+             if(n>15){for(i=15;i<=n-1;i++) e=e","f[i]}
+             sub(/^ /,"",e); print "  " f[1] "  [" substr(e,1,id) "]" }' "$WORK/rows"
        exit 1 ;;
     *) echo "
 '$SSID' matched $NC BSSIDs - refusing to guess which one is yours:"
@@ -215,7 +249,7 @@ CIPH="$(printf '%s' "$TARGET_ROW" | tr ',' '\n' | sed 's/^ *//;s/ *$//' | grep -
 AKM="$(printf '%s'  "$TARGET_ROW" | tr ',' '\n' | sed 's/^ *//;s/ *$//' | grep -m1 -E '^(PSK|SAE|EAP|none|MGT)$')"
 SIGL="$(printf '%s' "$TARGET_ROW" | tr ',' '\n' | sed 's/^ *//;s/ *$//' | grep -m1 -E '^-?[0-9]{2}$')"
 CLIENTS="$(sta_of "$CAND" | grep -c ':')"; CLIENTS="${CLIENTS:-0}"
-ESSID_SHOWN="$(printf '%s' "$TARGET_ROW" | cut -d, -f14 | sed 's/^ *//;s/ *$//')"
+ESSID_SHOWN="$(essid_of_row "$CAND" "$WORK/rows")"
 say "ESSID     : ${ESSID_SHOWN:-?}"
 say "security  : ${PRIV:-?} / ${CIPH:-?} / ${AKM:-?}    signal: ${SIGL:-?} dBm    clients seen: $CLIENTS"
 
