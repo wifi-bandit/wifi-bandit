@@ -48,12 +48,15 @@ set -u
 umask 077   # every artifact this script creates is credential-adjacent
 
 IFACE=""; SSID=""; BSSID_OPT=""; DO_TARGET=0; MON=""; MON_MADE_BY_US=0; KEEP=0; OUTDIR="$PWD"
+KEEP_RAW=0   # off: the channel-wide pcap stays in the 0700 temp dir and dies with it
+NM_WAS=0     # was NetworkManager running before airmon-ng check kill? restore on exit
 CHAN=1   # target sits on 2.4 GHz ch 1; also used as "-c <CHAN>a" for hcxdumptool
 while [ $# -gt 0 ]; do
   case "$1" in
     --iface)  IFACE="${2:-}"; shift 2 ;;
     --ssid)   SSID="${2:-}"; shift 2 ;;
     --bssid)  BSSID_OPT="${2:-}"; shift 2 ;;
+    --keep-raw) KEEP_RAW=1; shift ;;
     --target) DO_TARGET=1; shift ;;
     --out)    OUTDIR="${2:-}"; shift 2 ;;
     -h|--help) sed -n '2,35p' "$0"; exit 0 ;;
@@ -172,6 +175,12 @@ save_out() {
 # <<< out-helpers
 cleanup() {
   [ "$MON_MADE_BY_US" = 1 ] && [ -n "$MON" ] && iw dev "$MON" del >/dev/null 2>&1
+  # airmon-ng check kill stops NetworkManager, and a VM's DHCP lease then expires
+  # with nothing left to renew it - the guest goes dark mid-audit. Put it back.
+  if [ "$NM_WAS" = 1 ]; then
+    systemctl start NetworkManager >/dev/null 2>&1
+    dhclient -1 -q "$(ip route 2>/dev/null | awk '/default/{print $5; exit}')" >/dev/null 2>&1
+  fi
   if [ "$KEEP" = 1 ]; then
     printf '\n[KEEP] captures retained here (mode 0700, root-owned): %s\n' "$WORK"
   else
@@ -259,6 +268,7 @@ iw reg get 2>/dev/null | grep -q "PL" || { warn "regdomain is not PL"; note "run
 
 # ---------------------------------------------------------------- 5. bring up monitor
 head_ "5. bring up a monitor interface"
+NM_WAS=0; pgrep -x NetworkManager >/dev/null 2>&1 && NM_WAS=1
 airmon-ng check kill >/dev/null 2>&1
 MON="$(iw dev | awk '/Interface /{print $2}' | grep -E 'mon' | head -1)"
 if [ -n "$MON" ]; then
@@ -299,7 +309,7 @@ if command -v airodump-ng >/dev/null; then
   kill -0 "$AD" 2>/dev/null && { kill -KILL "$AD" 2>/dev/null; warn "airodump-ng needed SIGKILL"; }
   wait "$AD" 2>/dev/null
   if [ -f "$APCSV" ]; then
-    SEEN="$(awk -F, '$1 ~ /^[0-9a-fA-F]{2}(:[0-9a-fA-F]{2}){5}$/ {print $1}' "$APCSV" | sort -u | wc -l)"
+    SEEN="$(awk -F, 'length($1) == 17 && $1 ~ /^[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:/ {print $1}' "$APCSV" | sort -u | wc -l)"
     SEEN="${SEEN:-0}"
     case "$SEEN" in ''|*[!0-9]*) SEEN=0 ;; esac
   fi
@@ -317,14 +327,15 @@ if [ "$SEEN" -gt 0 ]; then
     # "LAB_WIFI_2.4" (Ralink, ch 9) sits next to the intended
     # "LAB_WIFI_ROUTER_2.4" (Broadcom, ch 1), and --ssid LAB_WIFI would have
     # attacked the wrong building.
+    # Compare the ESSID COLUMN (14), not every field: airodump pads that column with
+    # exactly one leading space plus trailing fill, so strip those and compare exactly.
+    # MAC anchored by length+prefix (interval-free, works in mawk and gawk alike).
     MATCHES="$(awk -F, -v s="$SSID" '
       BEGIN { ap = 1 }
       /^$/ || /Station MAC/ { ap = 0 }
-      ap && $1 ~ /^[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:/ {
-        for (i = 1; i <= NF; i++) {
-          f = $i; gsub(/^ +| +$/, "", f)
-          if (f == s) { print $1; break }
-        }
+      ap && length($1) == 17 && $1 ~ /^[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:/ {
+        e = $14; sub(/^ /, "", e); sub(/ +$/, "", e)
+        if (e == s) print $1
       }' "$APCSV" | sort -u)"
     N="$(printf '%s\n' "$MATCHES" | grep -c ':')"
     case "$N" in
@@ -371,9 +382,11 @@ fi
 BSSID="$TARGET_BSSID"
 if [ "$DO_TARGET" = 1 ] && [ -n "$SSID" ]; then
   head_ "8. end-to-end: PMKID against the target"
-  # stage 6 already resolved it from the airodump survey; fall back to a scan on the
-  # MANAGED interface, where `iw scan` is actually valid (it is not on a monitor iface)
-  [ -z "$BSSID" ] && BSSID=$(iw dev "$IFACE" scan 2>/dev/null | awk -v s="$SSID" '/^BSS /{b=$2} $0=="SSID: "s{print b; exit}')
+  # No silent re-resolution here. A first-match fallback would defeat the ambiguity
+  # refusal above: on a channel where a neighbour echoes your SSID, "resolve again"
+  # just picks whichever one answers first. Unresolved means do not transmit.
+  [ -z "$BSSID" ] && { bad "target unresolved - refusing to capture against an unpinned BSSID"
+                       note "pass --bssid <MAC> to pin it explicitly"; }
   if [ -n "$BSSID" ]; then
     ok "target BSSID: $BSSID"
     # Flags verified against hcxdumptool 7.1.2 the hard way: output is -w (NOT -o),
@@ -400,7 +413,15 @@ if [ "$DO_TARGET" = 1 ] && [ -n "$SSID" ]; then
     if [ "$HASHES" -gt 0 ]; then
       if grep -q "PMKID" "$WORK/hash.target.22000" 2>/dev/null; then
         ok "PMKID captured for the pinned target only"
-        save_out "$WORK/pmkid.pcapng" pmkid-channel pcapng
+        # The raw pcap contains OTHER networks' crackable frames. Default: it never
+        # leaves the 0700 temp dir. --keep-raw is an explicit opt-in, and it is
+        # labelled as channel-wide so nobody mistakes it for a target-only capture.
+        if [ "$KEEP_RAW" = 1 ]; then
+          warn "--keep-raw: saving the CHANNEL-WIDE pcap (contains neighbours' frames)"
+          save_out "$WORK/pmkid.pcapng" pmkid-channel pcapng
+        else
+          note "raw channel-wide pcap stays in the temp dir and is deleted on exit"
+        fi
         save_out "$WORK/hash.target.22000" hash 22000
         if [ -n "$SAVED" ]; then
           # %q so a path containing a quote or a $ prints as a literal argument
@@ -412,7 +433,7 @@ if [ "$DO_TARGET" = 1 ] && [ -n "$SSID" ]; then
       else
         warn "pcap written but no PMKID inside yet (router only emits it during an
               authentication attempt) - capture a handshake instead, or re-run longer"
-        save_out "$WORK/pmkid.pcapng" pmkid-nokey pcapng
+        [ "$KEEP_RAW" = 1 ] && save_out "$WORK/pmkid.pcapng" pmkid-nokey pcapng
       fi
     else
       bad "hcxdumptool produced nothing"
