@@ -58,14 +58,22 @@ Not created yet. Build it through UTM's **New VM wizard**, not a hand-written bu
 sudo ./bin/kali-wifi-passthrough-check.sh --ssid LAB_WIFI_ROUTER --target --out captures
 ```
 
-`--out` defaults to the cwd; point it at `captures/` so nothing credential-shaped lands
-somewhere else. The script runs as root, so the output directory is treated as hostile:
-`umask 077` (everything 0600), `OUTDIR` vetted component-by-component (a world-writable or
-foreign-owned ancestor is refused outright — that is what makes a pre-plant race possible),
-a 64-bit random suffix on every leaf name, `O_EXCL` creation via bash noclobber, and
-`chown -h` for the handback so a swapped-in symlink never transfers ownership of its
-target. Refused saves retain the private temp dir and print the path instead of letting the
-`EXIT` trap delete the capture.
+`--out` defaults to the cwd; `--out captures` (relative) is fine and is the recommended
+form. The script runs as root, so the output directory is canonicalized with `cd && pwd -P`
+and *that resolved path* is both what gets vetted and what gets written — never the
+caller's spelling. Every component of it must exist, not be a symlink, have readable
+permissions (unreadable fails closed), be **owner-writable only** (group-write or
+other-write bits are rejected, since group members can pre-plant a path as easily as
+"other" can), and be owned by root or by you. Leaf names carry 64 bits of entropy, files are
+created with `O_EXCL` via bash noclobber under `umask 077`, and the ownership handback uses
+`chown -h` so a swapped-in symlink never transfers ownership of its target. A refused save
+retains the private temp dir and prints its path rather than letting the `EXIT` trap delete
+the capture.
+
+One caveat that cost a round of review: an earlier version walked the *lexical* path, so a
+relative `--out` was expanded to `/captures`, found not to exist, was skipped, and root
+wrote + chowned into a directory that had never been checked. `bash bin/test-save-out.sh
+/tmp/prev-version.sh` reproduces exactly that failure (5 assertions).
 
 Verify it rather than trusting it (no radio needed, run on the host):
 
@@ -73,9 +81,11 @@ Verify it rather than trusting it (no radio needed, run on the host):
 bash bin/test-save-out.sh
 ```
 
-Ten cases / fourteen assertions: mode 600, unpredictable names, planted-leaf-symlink
-canary untouched, symlinked `OUTDIR` refused, writable ancestor refused, missing dir
-refused, `%q` round-trip on a path containing a quote, and 0700 temp dirs.
+Eleven cases / seventeen assertions: mode 600, unpredictable leaf names, a planted-leaf
+symlink canary left untouched, relative `--out` inside a world-writable cwd refused,
+group-writable ancestor refused, glob-bearing component judged rather than skipped,
+symlinked `OUTDIR` resolved and judged on its target, missing dir refused, `%q` round-trip
+on a path containing a quote, 0700 temp dirs, and the gate not blocking its own temp dir.
 
 Stages: device crossed → driver bound → firmware present/no load errors → monitor
 capability → RX → `aireplay-ng -9` injection → optional 60 s PMKID capture converted

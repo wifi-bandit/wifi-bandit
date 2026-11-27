@@ -22,10 +22,15 @@
 # Handling: everything written here is raw 802.11 frames or a crackable PMKID, and the
 # script runs as root, so the output directory is treated as hostile territory:
 #   - umask 077 -> every file is 0600, every temp dir 0700
-#   - OUTDIR is vetted: no symlink in any path component, not world-writable, owned by
-#     root or by the invoking user (a world-writable dir is what makes a pre-plant race
-#     possible at all, so /tmp and friends are refused outright)
-#   - leaf name carries 10 random chars, so it cannot be guessed in advance
+#   - OUTDIR is canonicalized with `cd && pwd -P` FIRST, and that resolved path is both
+#     what gets vetted and what gets written to. A relative --out is therefore judged
+#     properly instead of being walked as a bogus absolute path, and a symlinked --out is
+#     judged on its target rather than its spelling.
+#   - every component of the resolved path must: exist as a directory, not be a symlink,
+#     have readable permissions (unreadable = refused, fail closed), be writable by its
+#     OWNER ONLY (group-write or other-write bits rejected: 0022, since group members can
+#     pre-plant a path just as easily as others), and be owned by root or by you.
+#   - leaf name carries 64 bits of /dev/urandom entropy, so it cannot be guessed in advance
 #   - created with O_EXCL (bash noclobber) and never re-resolved; the ownership handback
 #     uses chown -h so a swapped-in symlink gets changed, not its target
 # Residual: this is shell, so there is a theoretical window between the exclusive create
@@ -54,7 +59,7 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-WORK="$(mktemp -d)"; RC=0; SAVED=""
+WORK="$(mktemp -d)"; RC=0; SAVED=""; OUTDIR_RESOLVED=""
 P=0; F=0; W=0
 ok()   { printf '[PASS] %s\n' "$*"; P=$((P+1)); }
 bad()  { printf '[FAIL] %s\n' "$*"; F=$((F+1)); RC=1; }
@@ -80,44 +85,57 @@ _file_uid()  { stat -f %u  "$1" 2>/dev/null || stat -c %u "$1" 2>/dev/null; }
 check_outdir() {
   d="$1"
   [ -d "$d" ] || { warn "output dir '$d' is not a directory"; return 1; }
-  [ -L "$d" ] && { warn "output dir '$d' is a symlink"; return 1; }
   myuid="$(id -u)"
   allow="${SUDO_UID:-$myuid}"
-  # Check every ancestor, not just the leaf. A symlinked component only matters if
-  # someone else could have created it, which is exactly the case we reject here -
-  # and rejecting raw symlinks everywhere would also reject /var->/private/var on
-  # macOS and every legit path, so the trust test is write-access, not existence.
+  # Resolve FIRST, then vet, and write to what we vetted. Three separate bugs lived
+  # here: a relative input turned "captures" into "/captures" so nothing was ever
+  # checked; an unset glob made a component like w*ild expand against the CWD; and
+  # vetting the lexical path meant the consumer could follow a symlink we never judged.
+  res="$(cd -- "$d" 2>/dev/null && pwd -P 2>/dev/null)"
+  if [ -z "$res" ] || [ ! -d "$res" ]; then
+    warn "cannot resolve output dir '$d' to a real directory"
+    return 1
+  fi
+  case "$res" in
+    /*) : ;;
+    *) warn "resolved path is not absolute: $res"; return 1 ;;
+  esac
+  OUTDIR_RESOLVED="$res"
+  # Vet every ancestor of the RESOLVED path, not just the leaf. A symlinked component
+  # only mattered if someone else could create it, and canonicalization removes that
+  # question entirely - so we judge the real directory instead of the name typed.
+  # Globbing must be off: an unquoted $res would expand a component like "w*ild"
+  # against the CWD, so we would vet a directory we are not writing into.
+  set -f
   oldIFS="$IFS"; IFS='/'
-  walk=""
-  for comp in $d; do
+  walk=""; verdict=0
+  for comp in $res; do
     [ -n "$comp" ] || continue
     if [ -z "$walk" ]; then walk="/$comp"; else walk="$walk/$comp"; fi
-    [ -d "$walk" ] || continue
+    if [ ! -d "$walk" ]; then
+      warn "path component is not a directory: $walk"; verdict=1; break
+    fi
+    if [ -L "$walk" ]; then
+      warn "symlink survived canonicalization: $walk"; verdict=2; break
+    fi
     m="$(_file_mode "$walk")"
-    if [ -n "$m" ]; then
-      case "$m" in *[!0-7]*) : ;;
-        *)
-          if [ $(( 8#$m & 8#0002 )) -ne 0 ]; then
-            IFS="$oldIFS"
-            warn "world-writable path component: $walk (mode $m) - a local user could race the write"
-            return 1
-          fi
-          ;;
-      esac
+    case "$m" in
+      ''|*[!0-7]*) warn "cannot read permissions of $walk"; verdict=3; break ;;
+    esac
+    # 0022, not 0002: group members can plant a pre-empting path just as easily as
+    # "other" can, and the sticky bit does not stop creation of new entries.
+    if [ $(( 8#$m & 8#0022 )) -ne 0 ]; then
+      warn "path component writable beyond its owner: $walk (mode $m) - a local user could race the write"
+      verdict=4; break
     fi
     o="$(_file_uid "$walk")"
-    if [ -n "$o" ]; then
-      case "$o" in
-        0|"$allow"|"$myuid") : ;;
-        *)
-          IFS="$oldIFS"
-          warn "path component owned by uid $o, not root or you: $walk"
-          return 1
-          ;;
-      esac
-    fi
+    case "$o" in
+      0|"$allow"|"$myuid") : ;;
+      *) warn "path component owned by uid $o, not root or you: $walk"; verdict=5; break ;;
+    esac
   done
-  IFS="$oldIFS"
+  IFS="$oldIFS"; set +f
+  [ "$verdict" = 0 ] || return 1
   return 0
 }
 
@@ -130,7 +148,9 @@ save_out() {
   fi
   rnd="$(rand_hex)"
   [ -n "$rnd" ] || rnd="$$${RANDOM}${RANDOM}"
-  out="$OUTDIR/$pfx.$(date -u +%Y%m%dT%H%M%SZ).$rnd.$sfx"
+  # Write into OUTDIR_RESOLVED - the exact string check_outdir judged - never back
+  # through the caller's spelling, which may be relative or route via a symlink.
+  out="$OUTDIR_RESOLVED/$pfx.$(date -u +%Y%m%dT%H%M%SZ).$rnd.$sfx"
   # set -C makes bash open with O_EXCL: fails on an existing file AND on a leaf symlink,
   # and the path is not re-resolved after creation.
   if ! ( set -C; cat "$src" > "$out" ) 2>/dev/null; then
