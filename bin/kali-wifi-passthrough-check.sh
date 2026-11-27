@@ -1,0 +1,233 @@
+#!/usr/bin/env bash
+# kali-wifi-passthrough-check.sh
+#
+# Run this INSIDE the Kali guest (not on the macOS host). It answers exactly one
+# question: can this VM reach the MediaTek MT7612U well enough to do monitor-mode
+# capture and frame injection, or are we about to lose an evening to the hypervisor?
+#
+#   Stage 1-4 : device + driver + firmware crossed the passthrough boundary
+#   Stage 5   : monitor mode interface comes up
+#   Stage 6   : RX works (frames actually arrive)
+#   Stage 7   : TX works  <-- the decisive one, aireplay-ng -9
+#   Stage 8   : end-to-end proof, only with --target
+#
+# Usage:
+#   sudo ./kali-wifi-passthrough-check.sh [--iface wlan0] [--ssid LAB_WIFI_ROUTER] [--target]
+#
+#   --target   after the pass/fail stages, resolve the SSID's BSSID, capture a PMKID
+#              for 60 s and convert it for hashcat. Needs the AP to be your own.
+#
+# Verdict meanings:
+#   PARTIAL = capture will work, injection will not. PMKID/handshake capture from the
+#             air is still possible; forced deauths are not. Adjust the plan, don't
+#             debug the VM forever.
+set -u
+
+IFACE=""; SSID=""; DO_TARGET=0; MON=""; MON_MADE_BY_US=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --iface)  IFACE="${2:-}"; shift 2 ;;
+    --ssid)   SSID="${2:-}"; shift 2 ;;
+    --target) DO_TARGET=1; shift ;;
+    -h|--help) sed -n '2,26p' "$0"; exit 0 ;;
+    *) echo "unknown arg: $1" >&2; exit 2 ;;
+  esac
+done
+
+WORK="$(mktemp -d)"; RC=0
+P=0; F=0; W=0
+ok()   { printf '[PASS] %s\n' "$*"; P=$((P+1)); }
+bad()  { printf '[FAIL] %s\n' "$*"; F=$((F+1)); RC=1; }
+warn() { printf '[WARN] %s\n' "$*"; W=$((W+1)); }
+note() { printf '       %s\n' "$*"; }
+head_() { printf '\n--- %s\n' "$*"; }
+cleanup() {
+  [ "$MON_MADE_BY_US" = 1 ] && [ -n "$MON" ] && iw dev "$MON" del >/dev/null 2>&1
+  rm -rf "$WORK"
+}
+trap cleanup EXIT
+
+[ "$(id -u)" = 0 ] || { echo "must run as root (needs dmesg, iw, injection)" >&2; exit 1; }
+
+head_ "0. environment"
+uname -m | grep -q aarch64 && note "arm64 guest" || note "arch: $(uname -m)"
+for t in lsusb iw airmon-ng aireplay-ng dmesg; do
+  command -v "$t" >/dev/null || bad "missing tool: $t (apt install usbutils iw aircrack-ng)"
+done
+[ $F -eq 0 ] && ok "tooling present"
+
+# ---------------------------------------------------------------- 1. USB boundary
+head_ "1. did the device cross the passthrough boundary?"
+DEV="$(lsusb -d 0e8d:7612 2>/dev/null | head -1)"
+if [ -n "$DEV" ]; then
+  ok "MT7612U visible to the guest"
+  note "$DEV"
+else
+  bad "no 0e8d:7612 on the guest's USB bus"
+  note "check UTM -> VM Settings -> the USB/UsbSharing entry, and that the device"
+  note "is on a DIRECT port, not the Genesys hub it was sitting on."
+  note "guest-visible devices:"; lsusb 2>/dev/null | sed 's/^/         /' | head -10
+  head_ "verdict"; echo "FAIL - the radio never reached the VM. Nothing below can work."; exit 1
+fi
+
+# ---------------------------------------------------------------- 2. driver bound
+head_ "2. driver bound?"
+if iw dev >/dev/null 2>&1 && iw dev | grep -q "Interface"; then
+  [ -z "$IFACE" ] && IFACE="$(iw dev | awk '/Interface /{print $2; exit}')"
+  ok "wireless interface present: $IFACE"
+  note "all interfaces:"; iw dev 2>/dev/null | grep Interface | sed 's/^ */         /'
+else
+  bad "no wireless interface -> driver not attached"
+  note "mt76 modules loaded?"; lsmod | grep -i mt76 | sed 's/^/         /' || echo "         (none)"
+  note "recent kernel messages:"; dmesg 2>/dev/null | grep -iE "mt76|usb" | tail -8 | sed 's/^/         /'
+fi
+
+# ---------------------------------------------------------------- 3. firmware
+head_ "3. mt7662 firmware"
+FW_OK=1
+for f in mt7662.bin mt7662_rom_patch.bin; do
+  if ls /lib/firmware/mediatek/$f /usr/lib/firmware/mediatek/$f >/dev/null 2>&1; then
+    note "found $f"
+  else
+    FW_OK=0; bad "missing $f"
+  fi
+done
+if [ $FW_OK = 1 ]; then
+  ok "firmware files on disk"
+else
+  note "apt update && apt install -y firmware-misc-nonfree"
+fi
+if dmesg 2>/dev/null | grep -qiE "mt76.*failed to load|Direct firmware load.*mt7662"; then
+  bad "kernel tried and FAILED to load mt7662 firmware"
+  dmesg | grep -iE "mt7662|failed to load" | tail -4 | sed 's/^/         /'
+  note "this is the classic passthrough failure: the firmware-upload control"
+  note "transfers did not survive the virtualised xHCI. Re-plug the card in UTM's"
+  note "USB menu and re-run, or try the other backend."
+else
+  ok "no firmware load errors in dmesg"
+fi
+
+# ---------------------------------------------------------------- 4. capability
+head_ "4. monitor mode + injection advertised by the driver"
+if iw dev "$IFACE" info >/dev/null 2>&1; then
+  iw dev "$IFACE" phy info 2>/dev/null | grep -A12 "valid interface combinations" | sed 's/^/         /'
+  if iw list 2>/dev/null | grep -A10 "Supported interface modes" | grep -qw monitor; then
+    ok "monitor mode is supported"
+  else
+    bad "driver does not list monitor mode"
+  fi
+  if iw list 2>/dev/null | grep -qE "^\s*Enabled packet injection|monitor changed hardware beacon filter"; then
+    note "kernel reports injection-capable monitor support"
+  fi
+else
+  bad "cannot query $IFACE"
+fi
+iw reg get 2>/dev/null | grep -q "PL" || { warn "regdomain is not PL"; note "run: iw reg set PL"; }
+
+# ---------------------------------------------------------------- 5. bring up monitor
+head_ "5. bring up a monitor interface"
+airmon-ng check kill >/dev/null 2>&1
+MON="$(iw dev | awk '/Interface /{print $2}' | grep -E 'mon' | head -1)"
+if [ -n "$MON" ]; then
+  ok "monitor interface exists: $MON"
+else
+  if airmon-ng start "$IFACE" >/dev/null 2>&1; then
+    MON="$(iw dev | awk '/Interface /{print $2}' | grep -E 'mon' | head -1)"
+  fi
+  if [ -z "$MON" ]; then
+    MON="mon0"
+    iw dev "$IFACE" interface add "$MON" type monitor >/dev/null 2>&1 && MON_MADE_BY_US=1
+  fi
+  [ -n "$MON" ] && iw dev "$MON" info >/dev/null 2>&1 \
+    && ok "created monitor interface: $MON" \
+    || bad "could not create a monitor interface"
+fi
+[ -n "$MON" ] && iw dev "$MON" info >/dev/null 2>&1 && {
+  ip link set "$MON" up >/dev/null 2>&1
+  iw dev "$MON" set freq 2412 >/dev/null 2>&1   # the target sits on channel 1
+  note "forced to 2.4 GHz ch 1 (target channel)"
+}
+
+# ---------------------------------------------------------------- 6. RX
+head_ "6. RX - do frames actually arrive?"
+RX=0
+timeout 25 iw dev "$MON" scan 2>/dev/null >"$WORK/scan.txt"
+NETS=$(grep -c "^BSS " "$WORK/scan.txt" 2>/dev/null); NETS=${NETS:-0}
+case "$NETS" in ''|*[!0-9]*) NETS=0 ;; esac
+[ "$NETS" -gt 0 ] && { ok "scan found $NETS BSSs (active RX works)"; RX=1; }
+if [ $RX = 0 ] && command -v tcpdump >/dev/null; then
+  timeout 12 tcpdump -I -i "$MON" -w "$WORK/rx.pcap" >/dev/null 2>&1
+  FR=$(tcpdump -r "$WORK/rx.pcap" 2>/dev/null | wc -l)
+  if [ "${FR:-0}" -gt 20 ]; then
+    ok "passive capture got $FR frames in 12 s (RX works even though active scan did not)"
+    RX=1
+  else
+    bad "no frames received - the radio is not actually listening in the guest"
+    note "usually the virtual USB bus dropping isochronous/bulk bursts: direct port, other port, or bare metal."
+  fi
+fi
+grep -i "LAB_WIFI" "$WORK/scan.txt" >/dev/null 2>&1 \
+  && ok "target SSID LAB_WIFI_ROUTER is visible from the guest" \
+  || warn "target SSID not seen in this scan window (re-run; 2.4 GHz only was scanned)"
+
+# ---------------------------------------------------------------- 7. TX / injection
+head_ "7. TX / injection  <-- the decisive test"
+aireplay-ng -9 "$MON" >"$WORK/inj.txt" 2>&1
+grep -E "Got (answer|response)" "$WORK/inj.txt" | head -3 | sed 's/^/         /'
+if grep -qiE "injection is working|This adapter (is capable|supports) of injection" "$WORK/inj.txt"; then
+  ok "INJECTION WORKS - full attack set is available"
+  INJ=1
+elif grep -qE "0/[0-9]+ Packets were got" "$WORK/inj.txt"; then
+  bad "injection failed - 0 replies received"
+  grep -E "Association|Trying with|0/[0-9]+" "$WORK/inj.txt" | tail -4 | sed 's/^/         /'
+  INJ=0
+else
+  warn "inconclusive injection result"
+  tail -6 "$WORK/inj.txt" | sed 's/^/         /'
+  INJ=0
+fi
+
+# ---------------------------------------------------------------- 8. end-to-end
+BSSID=""
+if [ "$DO_TARGET" = 1 ] && [ -n "$SSID" ]; then
+  head_ "8. end-to-end: PMKID against the target"
+  # `iw ... scan` prints the SSID on its own line as: SSID: <name>
+  BSSID=$(awk -v s="$SSID" '/^BSS /{b=$2} $0=="SSID: "s{print b; exit}' "$WORK/scan.txt")
+  [ -z "$BSSID" ] && BSSID=$(iw dev "$MON" scan 2>/dev/null | awk -v s="$SSID" '/^BSS /{b=$2} $0=="SSID: "s{print b; exit}')
+  if [ -n "$BSSID" ]; then
+    ok "target BSSID: $BSSID"
+    note "hcxdumptool for 60 s (PMKID needs no client and no deauth)..."
+    timeout 60 hcxdumptool -i "$MON" --bssid="$BSSID" -c 1 -o "$WORK/pmkid.pcapng" >/dev/null 2>&1
+    if [ -s "$WORK/pmkid.pcapng" ] && hcxpcapngtool -o "$WORK/hash.22000" "$WORK/pmkid.pcapng" >/dev/null 2>&1; then
+      if grep -q "PMKID" "$WORK/hash.22000" 2>/dev/null; then
+        ok "PMKID captured - copy $WORK/hash.22000 out and crack with:
+               hashcat -m 22000 -a 0 hash.22000 rockyou.txt -r best64.rule"
+        cp "$WORK/hash.22000" ./wifi-hash.22000 2>/dev/null && note "saved to ./wifi-hash.22000"
+      else
+        warn "pcap written but no PMKID inside yet (router only emits it during an
+              authentication attempt) - capture a handshake instead, or re-run longer"
+      fi
+    else
+      bad "hcxdumptool produced nothing"
+    fi
+  else
+    bad "could not resolve BSSID for '$SSID'"
+  fi
+fi
+
+# ---------------------------------------------------------------- verdict
+head_ "verdict"
+printf '  PASS %d   FAIL %d   WARN %d\n' "$P" "$F" "$W"
+if [ $F = 0 ] && [ "${INJ:-0}" = 1 ]; then
+  echo "  GO: this VM is a full audit rig. Everything in the plan is available."
+elif [ $RX = 1 ]; then
+  echo "  PARTIAL: capture works, injection does not."
+  echo "  Usable for: passive handshake capture, PMKID (often works without injection),"
+  echo "  recon, client inventory, tshark analysis. Not usable for: your own deauth"
+  echo "  floods. Substitute the phone you already use for forcing reconnects, or"
+  echo "  boot bare metal from the T7 if you need active attacks."
+else
+  echo "  NO-GO: the radio is not usable in this VM. Re-plug to a direct port and"
+  echo "  re-run; if stage 3 keeps failing, this is the passthrough, not you."
+fi
+exit $RC

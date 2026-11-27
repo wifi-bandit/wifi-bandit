@@ -1,0 +1,25 @@
+# --- never commit the 3.8 GB media, the captures, or the wordlists ---
+iso/
+*.iso
+*.qcow2
+*.img
+
+# captures contain PMKIDs / EAPOL frames = crackable offline forever
+captures/*
+!captures/.gitkeep
+*.pcap
+*.pcapng
+*.cap
+*.22000
+*.hccapx
+*.csv
+
+# wordlists are downloaded, not authored
+wordlists/*
+!wordlists/.gitkeep
+
+# anything credential-shaped
+*creds*
+*password*
+*.kdbx
+.env
