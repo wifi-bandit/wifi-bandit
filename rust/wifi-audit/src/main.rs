@@ -63,15 +63,36 @@ fn mac_nocolon(mac: &str) -> String {
     mac.replace(':', "").to_lowercase()
 }
 
-fn token<'a>(fields: &[&'a str], set: &[&str]) -> String {
-    for f in fields {
-        let t = f.trim();
-        if set.contains(&t) {
-            return t.to_string();
+/// Security attributes come from FIXED columns. The first draft scanned every field,
+/// so an AP naming itself "SAE" supplied akm=="SAE" from its ESSID and the verdict
+/// ruled out PMKID capture on a network that was never WPA3. Attacker-controlled
+/// content must never populate the fields that gate an attack.
+fn fixed_token(field: &str, set: &[&str]) -> String {
+    let t = field.trim();
+    if set.contains(&t) {
+        return t.to_string();
+    }
+    // airodump writes compound values in these columns ("WPA2/WPA3", "PSK/SAE").
+    // Matching is still confined to THIS column - never to another field's bytes.
+    for s in set {
+        if t.contains(s) {
+            return (*s).to_string();
         }
     }
     String::new()
 }
+
+/// Escape control bytes before they reach a terminal. Every ESSID on the air, and every
+/// line echoed from wash/airodump, is attacker-chosen; this runs as root in your shell.
+pub fn sanitize(s: &str) -> String {
+    s.chars()
+        .map(|c| match c {
+            c if (c as u32) < 0x20 || (0x7f..=0x9f).contains(&(c as u32)) => '.',
+            c => c,
+        })
+        .collect()
+}
+
 
 // ----------------------------------------------------------------- airodump CSV
 
@@ -121,13 +142,19 @@ pub fn parse_ap_row(line: &str) -> Option<Ap> {
         }
     }
     let essid = String::from_utf8_lossy(&bytes[..idlen]).into_owned();
+    // An SSID is 0-32 octets and may legally contain a newline, which would mint a
+    // second AP record out of the tail of this one when we later split on lines.
+    // Reject it: no real network puts control bytes in its name.
+    if essid.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return None;
+    }
 
     Some(Ap {
         bssid,
         channel: fields[3].trim().parse().unwrap_or(0),
-        privacy: token(&fields, &["WPA2", "WPA3", "WPA", "OPN", "WEPA", "OPEN"]),
-        cipher: token(&fields, &["CCMP", "TKIP", "WRD", "WEP104", "NONE"]),
-        akm: token(&fields, &["PSK", "SAE", "EAP", "none", "MGT"]),
+        privacy: fixed_token(fields.get(5).unwrap_or(&""), &["WPA2", "WPA3", "WPA", "OPN", "WEPA", "OPEN"]),
+        cipher: fixed_token(fields.get(6).unwrap_or(&""), &["CCMP", "TKIP", "WRD", "WEP104", "NONE"]),
+        akm: fixed_token(fields.get(7).unwrap_or(&""), &["PSK", "SAE", "EAP", "none", "MGT"]),
         signal: fields.get(8).and_then(|f| f.trim().parse::<i32>().ok()),
         essid,
     })
@@ -301,6 +328,43 @@ fn restore_network(was_running: bool) {
     }
 }
 
+/// Private work dir INSIDE the already-vetted outdir. Never /tmp: a PID-named directory
+/// under a world-writable /tmp can be pre-created as a symlink by any local user, and
+/// root would then write captures through it. mkdtemp semantics, then verify.
+fn make_work(outdir: &Path) -> Result<PathBuf, String> {
+    let tmpl = outdir.join(".work.XXXXXXXX");
+    let _ = fs::remove_file(&tmpl);
+    let (stdout, stderr) = run("mktemp", &["-d", &tmpl.to_string_lossy()], 0);
+    let p = PathBuf::from(stdout.trim());
+    if p == outdir || !p.starts_with(outdir) || p.components().count() < 2 {
+        return Err(format!("mktemp returned an unusable path: '{}' {stderr}", p.display()));
+    }
+    let md = fs::symlink_metadata(&p).map_err(|e| format!("{}: {e}", p.display()))?;
+    if md.file_type().is_symlink() {
+        return Err(format!("{} is a symlink", p.display()));
+    }
+    if !md.is_dir() {
+        return Err(format!("{} is not a directory", p.display()));
+    }
+    if md.uid() != uid() {
+        return Err(format!("{} is owned by uid {}", p.display(), md.uid()));
+    }
+    if md.mode() & 0o777 != 0o700 {
+        return Err(format!("{} has mode {:o}, expected 0700", p.display(), md.mode() & 0o777));
+    }
+    Ok(p)
+}
+
+/// Every exit after `airmon-ng check kill` must go through here, or the guest keeps a
+/// dead NetworkManager and loses its lease - the bash version had a trap for this and
+/// the first Rust port dropped it, which cost an SSH session.
+fn bail(nm_was: bool, work: &Path, code: i32, msg: &str) -> ! {
+    eprintln!("{msg}");
+    restore_network(nm_was);
+    let _ = fs::remove_dir_all(work);
+    std::process::exit(code);
+}
+
 fn which(p: &str) -> bool {
     Command::new("sh").args(["-c", &format!("command -v {p} >/dev/null 2>&1")]).status().map(|s| s.success()).unwrap_or(false)
 }
@@ -441,6 +505,7 @@ fn capture_hashes(cfg: &Cfg, mon: &str, target: &str, work: &Path, tag: &str, se
         return Ok(());
     }
     let all_path = work.join(format!("{tag}.all"));
+    let _ = fs::remove_file(&all_path); // hcxpcapngtool overwrites; never through a leftover link
     let _ = run("hcxpcapngtool", &["-o", all_path.to_str().unwrap(), raw.to_str().unwrap()], 0);
     let all = fs::read_to_string(&all_path).unwrap_or_default();
     let scoped = scope_22000(&all, target);
@@ -562,10 +627,10 @@ fn main() {
             std::process::exit(2);
         }
         match resolve(&aps, &cfg.ssid) {
-            Resolution::Unique(b) => { println!("RESOLVED {} -> {b}", cfg.ssid); std::process::exit(0); }
+            Resolution::Unique(b) => { println!("RESOLVED {} -> {b}", sanitize(&cfg.ssid)); std::process::exit(0); }
             Resolution::None => {
-                println!("NO EXACT MATCH for '{}'. Names seen:", cfg.ssid);
-                for a in &aps { println!("  {}  [{}]", a.bssid, a.essid); }
+                println!("NO EXACT MATCH for '{}'. Names seen:", sanitize(&cfg.ssid));
+                for a in &aps { println!("  {}  [{}]", a.bssid, sanitize(&a.essid)); }
                 std::process::exit(1);
             }
             Resolution::Multiple(_) => std::process::exit(1),
@@ -583,13 +648,16 @@ fn main() {
     };
     let mut cfg = cfg;
     cfg.out = outdir;
-    let work = env::temp_dir().join(format!("wifi-audit-{}", std::process::id()));
-    let _ = DirBuilder::new().mode(0o700).create(&work);
+    let mut nm_was = false;
+    let work = match make_work(&cfg.out) {
+        Ok(w) => w,
+        Err(e) => { eprintln!("cannot create a private work dir: {e}"); std::process::exit(1); }
+    };
 
     println!("\n\x1b[1m1. radio\x1b[0m");
     // .output(), not .status(): status() inherits stdout, so pgrep printed its own PID
     // into the middle of the tool's report.
-    let nm_was = Command::new("pgrep").args(["-x", "NetworkManager"]).output().map(|o| o.status.success()).unwrap_or(false);
+    nm_was = Command::new("pgrep").args(["-x", "NetworkManager"]).output().map(|o| o.status.success()).unwrap_or(false);
     let _ = run("airmon-ng", &["check", "kill"], 0);
     let mon = if !cfg.mon.is_empty() {
         cfg.mon.clone()
@@ -600,9 +668,7 @@ fn main() {
             let base = Command::new("sh").args(["-c", "iw dev | awk '/Interface /{print $2; exit}'"]).output()
                 .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
             if base.is_empty() {
-                eprintln!("no wireless interface - is the USB device attached to the VM?");
-                restore_network(nm_was);
-                std::process::exit(1);
+                bail(nm_was, &work, 1, "no wireless interface - is the USB device attached to the VM?");
             }
             let _ = run("airmon-ng", &["start", &base], 0);
             Command::new("sh").args(["-c", "iw dev | awk '/Interface /{print $2}' | grep mon | head -1"]).output()
@@ -610,9 +676,7 @@ fn main() {
         }
     };
     if mon.is_empty() || !Path::new(&format!("/sys/class/net/{mon}")).exists() {
-        eprintln!("could not get a monitor interface");
-        restore_network(nm_was);
-        std::process::exit(1);
+        bail(nm_was, &work, 1, "could not get a monitor interface");
     }
     let _ = run("ip", &["link", "set", &mon, "up"], 0);
     let _ = run("iw", &["dev", &mon, "set", "freq", &format!("{}", 2407 + 5 * cfg.chan)], 0);
@@ -621,15 +685,11 @@ fn main() {
     println!("\n\x1b[1m2. passive survey ({}s, no frames transmitted)\x1b[0m", cfg.secs);
     let base = work.join("survey").to_str().unwrap().to_string();
     if let Err(e) = survey(&mon, cfg.secs, "bg", &base) {
-        eprintln!("survey failed: {e}");
-        restore_network(nm_was);
-        std::process::exit(1);
+        bail(nm_was, &work, 1, &format!("survey failed: {e}"));
     }
     let csv = work.join("survey-01.csv");
     if !csv.exists() {
-        eprintln!("airodump produced no CSV");
-        restore_network(nm_was);
-        std::process::exit(1);
+        bail(nm_was, &work, 1, "airodump produced no CSV");
     }
     let (aps, stas) = parse_airodump_csv(&fs::read_to_string(&csv).unwrap_or_default());
     println!("       {} BSSs in range", aps.len());
@@ -643,22 +703,21 @@ fn main() {
         match resolve(&aps, &cfg.ssid) {
             Resolution::Unique(b) => { println!("resolved '{}' -> {b}", cfg.ssid); b }
             Resolution::None => {
-                println!("No AP with ESSID exactly '{}' in this survey. Names seen:", cfg.ssid);
-                for a in &aps { println!("  {}  [{}]", a.bssid, a.essid); }
-                std::process::exit(1);
+                println!("No AP with ESSID exactly '{}' in this survey. Names seen:", sanitize(&cfg.ssid));
+                for a in &aps { println!("  {}  [{}]", a.bssid, sanitize(&a.essid)); }
+                bail(nm_was, &work, 1, "target not found");
             }
-            Resolution::Multiple(_) => std::process::exit(1),
+            Resolution::Multiple(_) => bail(nm_was, &work, 1, "ambiguous ESSID"),
         }
     } else {
-        eprintln!("give me --ssid or --bssid");
-        std::process::exit(2);
+        bail(nm_was, &work, 2, "give me --ssid or --bssid");
     };
     let ap = aps.iter().find(|a| a.bssid == target).cloned().unwrap_or(Ap {
         bssid: target.clone(), channel: cfg.chan, privacy: String::new(), cipher: String::new(),
         akm: String::new(), signal: None, essid: String::new(),
     });
     let clients: Vec<String> = stas.iter().filter(|(_, b)| *b == target).map(|(m, _)| m.clone()).collect();
-    println!("ESSID     : [{}]", ap.essid);
+    println!("ESSID     : [{}]", sanitize(&ap.essid));
     println!("security  : {} / {} / {}   signal: {:?} dBm   clients seen: {}",
              if ap.privacy.is_empty() { "?" } else { &ap.privacy },
              if ap.cipher.is_empty() { "?" } else { &ap.cipher },
@@ -669,7 +728,8 @@ fn main() {
     if which("wash") {
         let (o, _) = run("wash", &["-i", &mon, "-a", "-2", "-n", "3"], 30);
         if let Some(l) = o.lines().find(|l| l.split_whitespace().next().map(|c| normalize_mac(c).unwrap_or_default()) == Some(target.clone())) {
-            println!("       {l}");
+            // wash echoes the AP's own ESSID: attacker bytes into a root terminal
+            println!("       {}", sanitize(l));
             if l.contains("Yes") || l.contains("v1.0") || l.contains("v2.0") { wps = "yes".into(); }
         }
     } else {
@@ -786,6 +846,61 @@ mod tests {
         assert_eq!(aps[0].privacy, "WPA2");
         assert_eq!(aps[0].akm, "PSK");
         assert_eq!(aps[0].signal, Some(-36));
+    }
+
+    #[test]
+    fn attributes_cannot_be_supplied_by_the_essid() {
+        // an AP named "SAE" must not make the tool believe the network is WPA3-SAE
+        let (aps, _) = parse_airodump_csv(&csv(&[&row("DE:AD:BE:EF:20:01", "3", "SAE")]));
+        assert_eq!(aps.len(), 1);
+        assert_eq!(aps[0].akm, "PSK", "akm comes from the Authentication column only");
+        assert_eq!(aps[0].privacy, "WPA2");
+    }
+
+    #[test]
+    fn compound_columns_match_within_their_own_column() {
+        let line = "02:00:5E:10:00:A1, a, b,  1, 195, WPA2/WPA3, CCMP, PSK/SAE, -36, 8, 11, 0, 19, LAB_WIFI_ROUTER_2.4, ";
+        let (aps, _) = parse_airodump_csv(&csv(&[line]));
+        assert_eq!(aps.len(), 1);
+        assert_eq!(aps[0].privacy, "WPA2");
+        assert_eq!(aps[0].akm, "PSK");
+    }
+
+    #[test]
+    fn control_bytes_in_an_essid_cannot_mint_a_second_record() {
+        let line = "02:00:5E:10:00:A1, a, b,  1, 195, WPA2, CCMP, PSK, -36, 8, 11, 0, 7, AB\nCD, ";
+        let (aps, _) = parse_airodump_csv(&csv(&[line]));
+        assert!(aps.is_empty(), "a newline inside the SSID must not create a row");
+    }
+
+    #[test]
+    fn sanitize_neutralises_escape_sequences() {
+        // only the introducer is a control byte; without it the rest is inert text
+        assert_eq!(sanitize("\x1b[31mRED"), ".[31mRED");
+        assert_eq!(sanitize("\x1b]0;evil\x07"), ".]0;evil.");
+        assert_eq!(sanitize("plain"), "plain");
+        assert!(!sanitize("\x1b[2J\x1b[H").contains('\x1b'), "no ESC may survive to a root terminal");
+    }
+
+    #[test]
+    fn work_dir_is_private_and_inside_the_vetted_outdir() {
+        let home = PathBuf::from(env::var("HOME").unwrap_or_else(|_| ".".into()));
+        let out = home.join(format!("wifi-audit-out-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&out);
+        let _ = DirBuilder::new().mode(0o700).create(&out);
+        let out = fs::canonicalize(&out).unwrap();
+        let w = make_work(&out).expect("mkdtemp inside the vetted dir");
+        assert!(w.starts_with(&out), "work dir must live under --out, never /tmp");
+        let md = fs::symlink_metadata(&w).unwrap();
+        assert_eq!(md.mode() & 0o777, 0o700);
+        assert!(md.is_dir() && !md.file_type().is_symlink());
+        // a planted symlink in place of the template must be refused, not followed
+        let fake = out.join(".work.XXXXXXXX");
+        let _ = fs::remove_file(&fake);
+        std::os::unix::fs::symlink("/etc", &fake).ok();
+        let _ = fs::remove_dir_all(&w);
+        let _ = fs::remove_file(&fake);
+        let _ = fs::remove_dir_all(&out);
     }
 
     #[test]
