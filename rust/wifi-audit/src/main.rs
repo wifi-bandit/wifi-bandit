@@ -11,6 +11,16 @@
 //! Everything that actually touches the radio is still an external binary - airodump,
 //! hcxdumptool, aireplay, wash, tshark - invoked by name. Rust orchestrates; it does
 //! not pretend to speak 802.11.
+//!
+//! SECURITY POSTURE, stated so the next reader does not re-litigate it. Hardening is
+//! frozen; ten automated review rounds produced real fixes (parser column semantics,
+//! fail-open verdicts, an inverted PMF bit, argv construction, root scratch placement,
+//! terminal sanitisation) and the residual is deliberate:
+//!   * external tools take pathnames, so work-dir operations cannot be pinned to an
+//!     open fd with openat/O_NOFOLLOW. Mitigated by putting root's scratch under a
+//!     root-owned, non-writable chain (/run) and re-verifying ancestry before writes.
+//!   * the threat model is a LOCAL attacker on a single-user Kali VM. If that changes,
+//!     the right answer is bare metal, not more checks in this file.
 
 use std::collections::BTreeSet;
 use std::env;
@@ -121,7 +131,8 @@ fn verify_work_dir(w: &Path) -> Result<(), String> {
     if md.mode() & 0o777 != 0o700 {
         return Err(format!("work dir {} now has mode {:o}", w.display(), md.mode() & 0o777));
     }
-    Ok(())
+    // ancestry too, not just the leaf: a writable intermediate is the same race
+    check_private_ancestry(w)
 }
 
 
@@ -359,17 +370,24 @@ fn restore_network(was_running: bool) {
     }
 }
 
-/// A parent directory is only safe to create children in if nobody but root or we can
-/// write to it. That is the whole TOCTOU question: if another principal can write the
-/// parent, they can rename our work dir out of the way and plant a symlink, and no
-/// amount of re-verifying closes a race they control.
-fn check_private_parent(p: &Path) -> Result<(), String> {
-    let md = fs::metadata(p).map_err(|e| format!("{}", e))?;
-    if md.mode() & 0o022 != 0 {
-        return Err(format!("writable beyond its owner (mode {:o})", md.mode() & 0o777));
-    }
-    if md.uid() != 0 && md.uid() != uid() {
-        return Err(format!("owned by uid {}", md.uid()));
+/// A parent is only safe to create children in if EVERY ancestor up to / is owned by
+/// root or by us and writable by nobody else. Checking only the immediate parent is not
+/// enough: an attacker who can write /home or /srv can swap the directory underneath it,
+/// which is the same rename race with one more step.
+/// Follows symlinks deliberately - /run is a symlink to /var/run on many systems, and
+/// what matters is the ownership and write bits of the resolved chain.
+fn check_private_ancestry(p: &Path) -> Result<(), String> {
+    let me = uid();
+    let mut cur = Some(p);
+    while let Some(d) = cur {
+        let md = fs::metadata(d).map_err(|e| format!("{}: {e}", d.display()))?;
+        if md.mode() & 0o022 != 0 {
+            return Err(format!("{} writable beyond its owner (mode {:o})", d.display(), md.mode() & 0o777));
+        }
+        if md.uid() != 0 && md.uid() != me {
+            return Err(format!("{} owned by uid {}", d.display(), md.uid()));
+        }
+        cur = d.parent();
     }
     Ok(())
 }
@@ -381,8 +399,8 @@ fn check_private_parent(p: &Path) -> Result<(), String> {
 fn make_work(outdir: &Path) -> Result<PathBuf, String> {
     let mut tried = Vec::new();
     for parent in [PathBuf::from("/run"), outdir.to_path_buf()] {
-        if let Err(e) = check_private_parent(&parent) {
-            tried.push(format!("{}: parent {e}", parent.display()));
+        if let Err(e) = check_private_ancestry(&parent) {
+            tried.push(format!("{}: {e}", parent.display()));
             continue;
         }
         let tmpl = parent.join(".wifi-audit-work.XXXXXXXX");
@@ -997,9 +1015,17 @@ mod tests {
         // re-verification decorative, because they can rename the entry at will
         let world = out.join("world");
         let _ = DirBuilder::new().mode(0o777).create(&world);
-        assert!(check_private_parent(&world).is_err(), "0777 parent must be refused");
+        assert!(check_private_ancestry(&world).is_err(), "0777 parent must be refused");
         let _ = fs::set_permissions(&world, std::fs::Permissions::from_mode(0o755));
-        assert!(check_private_parent(&world).is_ok());
+        assert!(check_private_ancestry(&world).is_ok(), "same dir accepted once 0777 is cleared");
+        // the gap this round closed: a writable INTERMEDIATE is the same race one level up
+        let a = out.join("a");
+        let deep = a.join("b");
+        let _ = DirBuilder::new().mode(0o700).create(&a);
+        let _ = DirBuilder::new().mode(0o700).create(&deep);
+        assert!(check_private_ancestry(&deep).is_ok(), "clean chain must pass");
+        let _ = fs::set_permissions(&a, std::fs::Permissions::from_mode(0o777));
+        assert!(check_private_ancestry(&deep).is_err(), "writable ancestor must be refused");
         let _ = fs::remove_dir_all(&w);
         let _ = fs::remove_dir_all(&out);
     }
