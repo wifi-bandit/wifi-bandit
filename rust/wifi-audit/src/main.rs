@@ -522,6 +522,17 @@ fn prompt_yn(q: &str) -> bool {
     matches!(l.trim().to_lowercase().as_str(), "y" | "yes")
 }
 
+/// Is this ESSID safe to interpolate into bettercap's `;`-separated eval language?
+/// The SSID is air-borne, attacker-chosen bytes: a hostile AP beaconing
+/// `x; !rm -rf /` or `x; net.sniff off` would inject commands (bettercap `!` runs
+/// a shell). sanitize() only strips control bytes for DISPLAY, so it is NOT enough
+/// here. Allowlist instead: non-empty, <=32, and only [A-Za-z0-9 _.-]. Anything else
+/// must not reach the eval sink.
+fn safe_essid_for_eval(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 32
+        && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '_' | '-' | '.'))
+}
+
 // ----------------------------------------------------------------- config
 
 #[derive(Default)]
@@ -827,6 +838,13 @@ fn action_twin(cfg: &Cfg, mon: &str, ap_essid: &str) {
     if which("airgeddon") {
         println!("starting airgeddon (interactive): pick evil twin / AP clone");
         run_inherit("airgeddon", &[]);
+    } else if !safe_essid_for_eval(ap_essid) {
+        // The SSID is air-borne attacker bytes. bettercap's eval language separates
+        // commands with ';' and runs shell via '!', so an AP beaconing
+        // `x; !rm -rf /` would inject. Refuse the string-interpolation path.
+        println!("  [REFUSED] SSID [{ap_essid}] contains bytes that are not safe to pass");
+        println!("            into bettercap's eval language (allowlist: A-Za-z0-9 _.- , <=32).");
+        println!("            Use the interactive airgeddon path, or set the SSID by hand.");
     } else {
         println!("best-effort bettercap evil twin - VERIFY module names for your bettercap version");
         let eval = format!("wifi.recon on; ap.evil on; ap.evil.ssid {ap_essid}; ap.evil.channel {}; http.proxy.on; dns.spoof.on; net.sniff on", cfg.chan);
@@ -1225,6 +1243,19 @@ mod tests {
         assert!(n.to_string_lossy().contains("163000"), "must pick the newest timestamp");
         assert!(newest(&d, "9999").is_none());
         let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn eval_sink_rejects_injected_essids() {
+        assert!(safe_essid_for_eval("LAB_WIFI_ROUTER_2.4"));
+        assert!(safe_essid_for_eval("my-lab wifi.1"));
+        // the air-borne injection cases bettercap's ';'/'!' grammar would execute
+        assert!(!safe_essid_for_eval("x; !rm -rf /"));
+        assert!(!safe_essid_for_eval("x; net.sniff off"));
+        assert!(!safe_essid_for_eval("x`id`"));
+        assert!(!safe_essid_for_eval("x\"y'z"));
+        assert!(!safe_essid_for_eval(""));
+        assert!(!safe_essid_for_eval(&"a".repeat(33)));
     }
 
     #[test]
