@@ -359,31 +359,56 @@ fn restore_network(was_running: bool) {
     }
 }
 
-/// Private work dir INSIDE the already-vetted outdir. Never /tmp: a PID-named directory
-/// under a world-writable /tmp can be pre-created as a symlink by any local user, and
-/// root would then write captures through it. mkdtemp semantics, then verify.
+/// A parent directory is only safe to create children in if nobody but root or we can
+/// write to it. That is the whole TOCTOU question: if another principal can write the
+/// parent, they can rename our work dir out of the way and plant a symlink, and no
+/// amount of re-verifying closes a race they control.
+fn check_private_parent(p: &Path) -> Result<(), String> {
+    let md = fs::metadata(p).map_err(|e| format!("{}", e))?;
+    if md.mode() & 0o022 != 0 {
+        return Err(format!("writable beyond its owner (mode {:o})", md.mode() & 0o777));
+    }
+    if md.uid() != 0 && md.uid() != uid() {
+        return Err(format!("owned by uid {}", md.uid()));
+    }
+    Ok(())
+}
+
+/// Root's scratch space. /run first: it is root-owned 0755, so the rename race is
+/// closed by the filesystem rather than by re-checking. The vetted --out is only used
+/// as a fallback, and only when IT is also unwriteable by others - which for a normal
+/// `sudo --out /home/kali/captures` it is not, and that is the point.
 fn make_work(outdir: &Path) -> Result<PathBuf, String> {
-    let tmpl = outdir.join(".work.XXXXXXXX");
-    let _ = fs::remove_file(&tmpl);
-    let (stdout, stderr) = run("mktemp", &["-d", &tmpl.to_string_lossy()], 0);
-    let p = PathBuf::from(stdout.trim());
-    if p == outdir || !p.starts_with(outdir) || p.components().count() < 2 {
-        return Err(format!("mktemp returned an unusable path: '{}' {stderr}", p.display()));
+    let mut tried = Vec::new();
+    for parent in [PathBuf::from("/run"), outdir.to_path_buf()] {
+        if let Err(e) = check_private_parent(&parent) {
+            tried.push(format!("{}: parent {e}", parent.display()));
+            continue;
+        }
+        let tmpl = parent.join(".wifi-audit-work.XXXXXXXX");
+        let (stdout, stderr) = run("mktemp", &["-d", &tmpl.to_string_lossy()], 0);
+        let p = PathBuf::from(stdout.trim());
+        if p == parent || !p.starts_with(&parent) {
+            tried.push(format!("{}: mktemp unusable ({})", parent.display(), stderr.trim()));
+            continue;
+        }
+        let md = match fs::symlink_metadata(&p) {
+            Ok(m) => m,
+            Err(e) => { tried.push(format!("{}: {e}", p.display())); continue; }
+        };
+        if md.file_type().is_symlink() || !md.is_dir() {
+            let _ = fs::remove_file(&p);
+            tried.push(format!("{}: not a real directory", p.display()));
+            continue;
+        }
+        if md.uid() != uid() || md.mode() & 0o777 != 0o700 {
+            let _ = fs::remove_dir_all(&p);
+            tried.push(format!("{}: uid {} mode {:o}", p.display(), md.uid(), md.mode() & 0o777));
+            continue;
+        }
+        return Ok(p);
     }
-    let md = fs::symlink_metadata(&p).map_err(|e| format!("{}: {e}", p.display()))?;
-    if md.file_type().is_symlink() {
-        return Err(format!("{} is a symlink", p.display()));
-    }
-    if !md.is_dir() {
-        return Err(format!("{} is not a directory", p.display()));
-    }
-    if md.uid() != uid() {
-        return Err(format!("{} is owned by uid {}", p.display(), md.uid()));
-    }
-    if md.mode() & 0o777 != 0o700 {
-        return Err(format!("{} has mode {:o}, expected 0700", p.display(), md.mode() & 0o777));
-    }
-    Ok(p)
+    Err(tried.join(" | "))
 }
 
 /// Every exit after `airmon-ng check kill` must go through here, or the guest keeps a
@@ -956,23 +981,26 @@ mod tests {
     }
 
     #[test]
-    fn work_dir_is_private_and_inside_the_vetted_outdir() {
+    fn work_dir_lives_where_no_other_principal_can_rename_it() {
         let home = PathBuf::from(env::var("HOME").unwrap_or_else(|_| ".".into()));
         let out = home.join(format!("wifi-audit-out-{}", std::process::id()));
         let _ = fs::remove_dir_all(&out);
         let _ = DirBuilder::new().mode(0o700).create(&out);
         let out = fs::canonicalize(&out).unwrap();
-        let w = make_work(&out).expect("mkdtemp inside the vetted dir");
-        assert!(w.starts_with(&out), "work dir must live under --out, never /tmp");
+        let w = make_work(&out).expect("make_work must find a usable parent");
+        assert!(w.starts_with("/run") || w.starts_with(&out), "never /tmp");
         let md = fs::symlink_metadata(&w).unwrap();
         assert_eq!(md.mode() & 0o777, 0o700);
+        assert_eq!(md.uid(), uid());
         assert!(md.is_dir() && !md.file_type().is_symlink());
-        // a planted symlink in place of the template must be refused, not followed
-        let fake = out.join(".work.XXXXXXXX");
-        let _ = fs::remove_file(&fake);
-        std::os::unix::fs::symlink("/etc", &fake).ok();
+        // the reason /run is preferred: a parent another user can write makes every
+        // re-verification decorative, because they can rename the entry at will
+        let world = out.join("world");
+        let _ = DirBuilder::new().mode(0o777).create(&world);
+        assert!(check_private_parent(&world).is_err(), "0777 parent must be refused");
+        let _ = fs::set_permissions(&world, std::fs::Permissions::from_mode(0o755));
+        assert!(check_private_parent(&world).is_ok());
         let _ = fs::remove_dir_all(&w);
-        let _ = fs::remove_file(&fake);
         let _ = fs::remove_dir_all(&out);
     }
 
