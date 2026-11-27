@@ -1,4 +1,10 @@
 #!/usr/bin/env bash
+# SUPERSEDED: use rust/wifi-audit (built on the guest as ~/wifi-audit/target/release/
+# wifi-audit). Kept for reference only - it is NOT being patched further. Two copies of
+# the same scoping logic is how this script ended up calling an undefined `warn` and
+# reporting "refusing --out" for a bug that was not a refusal. The Rust version has the
+# parser, the argv construction and the output gating as pure functions with 20 tests.
+#
 # wifi-audit-menu.sh - recon, feasibility verdict, then a menu of what actually applies.
 #
 # Run this INSIDE the Kali guest (it needs the radio). wifite2 automates attacks and
@@ -65,6 +71,14 @@ eval "$(awk '/>>> out-helpers/,/<<< out-helpers/' "$HELPERS")" || exit 1
 say()  { printf '%s\n' "$*"; }
 dim()  { printf '       %s\n' "$*"; }
 hdr()  { printf '\n\033[1m%s\033[0m\n' "$*"; }
+# The eval'd out-helpers call warn/note/ok/bad. They lived only in the check script, so
+# in this menu check_outdir died on "warn: command not found" (exit 127) and its failure
+# was indistinguishable from a genuine refusal - which is part of why this is being
+# rewritten in Rust with one implementation instead of two drifting copies.
+warn() { printf '[WARN] %s\n' "$*"; }
+note() { printf '       %s\n' "$*"; }
+ok()   { printf '[PASS] %s\n' "$*"; }
+bad()  { printf '[FAIL] %s\n' "$*"; }
 
 # ---------------------------------------------------------------- target resolution
 # Reads an airodump CSV (with the AP/STA section tags this script adds) and prints the

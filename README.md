@@ -112,6 +112,43 @@ apt update && apt install -y aircrack-ng hcxdumptool hcxtools reaver bully \
 gunzip -f /usr/share/wordlists/rockyou.txt.gz
 ```
 
+## Tooling
+
+`rust/wifi-audit` is the live tool. Built **on the guest** (Kali arm64, rustc 1.98 from
+apt), no crates, 648 KB:
+
+```bash
+cd ~/wifi-audit && cargo build --release --offline
+sudo ~/wifi-audit/target/release/wifi-audit --bssid 02:00:5E:10:00:A1 --out /home/kali/captures
+```
+
+Recon → feasibility verdict table with reasons → menu of only the viable attacks.
+`cargo test --offline` runs 20 tests covering the parser, argv construction, hash
+scoping and output gating. `--parse-csv FILE` resolves a target from a saved survey with
+no radio and no root, which is what makes the parser testable at all.
+
+`bin/wifi-audit-menu.sh` is **superseded and not being patched** — keeping two copies of
+the scoping logic is what produced its last bug. `bin/kali-wifi-passthrough-check.sh`
+remains the hardware/passthrough probe.
+
+## Findings (2026-11-27)
+
+| | |
+|---|---|
+| Gateway | **Orange FunBox 6** (Poland), Broadcom radio — cert `O=Orange, CN=984265-Funbox6-N7211096Y009223`, issuer "Orange Devices Generic40 CA", valid 2021→2036 |
+| On-air SSID | `LAB_WIFI_ROUTER_2.4` (not `LAB_WIFI_ROUTER`), ch 1, WPA2 / CCMP / **PSK**, −33 dBm, 3 clients seen |
+| WPS | **not advertised** → PIN brute and Pixie Dust unavailable. Good. |
+| PMF | **capable, not required** (RSN cap `0x008c`). Unauthenticated deauth works in general, but any client that negotiated PMF will silently ignore it |
+| Handshakes | 3 captured with **no deauth** (hcxdumptool rogue M1 + client E2) |
+| PMKID | not obtained; digests were M12E2, not PMKID |
+| Key strength | rockyou (14.3M) exhausted in **1m46s at 90,592 H/s** on the M5 with **0 hits** → the PSK is not a dictionary word |
+| Gateway surface | 53, 80, 443, **445 open**; admin answers `200` over **plain HTTP** on the LAN; SMB is **SMBv1 / NT LM 0.12** |
+| Virtualization cost | ~10% of RX frames dropped by the kernel (`1478/14955`) — usable, not ideal |
+| Second AP | `LAB_WIFI_2.4` on ch 9, Ralink OUI — **not yours**; a neighbour. Also a hidden-SSID Ralink AP on ch 9 |
+
+Highest-value remaining work, in order: SMBv1 on the gateway, admin panel over HTTP,
+client isolation between LAN devices, and whether the panel is reachable from the WAN.
+
 ## Layout
 
 ```
