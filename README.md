@@ -1,7 +1,11 @@
-# wifi-pentest
+# lab/wifi-pentest
 
 Authorized security test of my own WLAN (`LAB_WIFI_ROUTER`) from a macOS host.
-Separate from the app-security tooling in `cybertoolkit` — this is radio work.
+Radio work, kept under `lab/` rather than beside the app-security tooling.
+
+Started as a standalone repo at `~/wifi-pentest`; folded in here on 2026-11-27 with
+`git subtree add`, so its four commits are still in `git log`. Only tracked files cross a
+subtree boundary, so `iso/` was moved by hand afterwards.
 
 ## Target, as measured (not assumed)
 
@@ -39,12 +43,15 @@ Never committed — `iso/` is gitignored.
 
 Not created yet. Build it through UTM's **New VM wizard**, not a hand-written bundle:
 
-- **Virtualize → Linux → ARM64** — i.e. the **Apple / Virtualization.framework** backend.
+- **Virtualize → Linux → ARM64**, and **turn ON "Use Apple's Virtualization Framework"**.
   This is the one with real USB passthrough (`VZUSBPassthroughDeviceConfiguration` +
   `VZUSBController`); UTM 5.0.9 carries the `com.apple.developer.accessory-access.usb`
   and `com.apple.vm.device-access` entitlements. The QEMU backend's CocoaSpice
   `usb-redir` path serializes URBs through a userspace SPICE channel — worse for
   monitor-mode RX bursts, so don't use it here.
+- Verified in the binary, **not** in the UI: if the USB/device-sharing section is missing
+  or greyed out with Apple Virtualization enabled, that is UTM gating the feature to QEMU,
+  and the fallback is the QEMU backend. Check that on screen before debugging anything else.
 - ~6 GB RAM, 4–6 vCPU, 50–60 GB disk, ISO as boot drive first in order.
 - Enable the USB sharing option, then **test the boundary with the (uncabled) Realtek
   ethernet dongle first** — simple driver, no firmware upload, so it separates

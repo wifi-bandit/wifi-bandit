@@ -37,7 +37,7 @@
 # and the chown. It requires a local user able to write in an already-vetted OUTDIR, which
 # by construction they are not. If you run this on a shared machine, skip --target and
 # read the capture with sudo instead. A captured PMKID cracks offline indefinitely - keep
-# --out inside ~/wifi-pentest/captures (gitignored) and delete it when the engagement
+# --out inside this directory's captures/ (gitignored) and delete it when the engagement
 # ends. Rotating the PSK does invalidate any earlier capture.
 #
 # Verdict meanings:

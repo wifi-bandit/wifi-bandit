@@ -15,7 +15,9 @@
 # Uses BSD stat (-f %Lp); the helpers fall back to GNU stat (-c %a) inside Kali.
 set -u
 umask 077
-SRC="${1:-$HOME/wifi-pentest/bin/kali-wifi-passthrough-check.sh}"
+# Default: the sibling script. Override with an explicit path to test another version -
+# e.g. `bash bin/test-save-out.sh /tmp/prev-version.sh` to confirm a case really discriminates.
+SRC="${1:-$(dirname "$0")/kali-wifi-passthrough-check.sh}"
 [ -f "$SRC" ] || { echo "no such script: $SRC" >&2; exit 2; }
 eval "$(awk '/>>> out-helpers/,/<<< out-helpers/' "$SRC")"
 ORIG_RAND_HEX="$(declare -f rand_hex)"
