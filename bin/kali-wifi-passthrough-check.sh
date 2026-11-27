@@ -20,11 +20,20 @@
 #   --out DIR  where the capture + hash are saved (default: current directory).
 #
 # Handling: everything written here is raw 802.11 frames or a crackable PMKID, and the
-# script runs as root. Output is created owner-only (umask 077, mode 0600) and
-# exclusively (O_EXCL semantics, so an existing file or a symlink is never followed or
-# clobbered), then chowned to the invoking sudo user. A captured PMKID cracks offline
-# indefinitely - keep --out inside ~/wifi-pentest/captures (gitignored) and delete it
-# when the engagement ends. Rotating the PSK does invalidate any earlier capture.
+# script runs as root, so the output directory is treated as hostile territory:
+#   - umask 077 -> every file is 0600, every temp dir 0700
+#   - OUTDIR is vetted: no symlink in any path component, not world-writable, owned by
+#     root or by the invoking user (a world-writable dir is what makes a pre-plant race
+#     possible at all, so /tmp and friends are refused outright)
+#   - leaf name carries 10 random chars, so it cannot be guessed in advance
+#   - created with O_EXCL (bash noclobber) and never re-resolved; the ownership handback
+#     uses chown -h so a swapped-in symlink gets changed, not its target
+# Residual: this is shell, so there is a theoretical window between the exclusive create
+# and the chown. It requires a local user able to write in an already-vetted OUTDIR, which
+# by construction they are not. If you run this on a shared machine, skip --target and
+# read the capture with sudo instead. A captured PMKID cracks offline indefinitely - keep
+# --out inside ~/wifi-pentest/captures (gitignored) and delete it when the engagement
+# ends. Rotating the PSK does invalidate any earlier capture.
 #
 # Verdict meanings:
 #   PARTIAL = capture will work, injection will not. PMKID/handshake capture from the
@@ -52,26 +61,93 @@ bad()  { printf '[FAIL] %s\n' "$*"; F=$((F+1)); RC=1; }
 warn() { printf '[WARN] %s\n' "$*"; W=$((W+1)); }
 note() { printf '       %s\n' "$*"; }
 head_() { printf '\n--- %s\n' "$*"; }
-# Save a capture/hash out of the private temp dir. Never follows or clobbers an
-# existing path, never lands world-readable, and never depends on a predictable name.
+# >>> out-helpers (this region is extracted verbatim by bin/test-save-out.sh)
+# A timestamp alone is predictable to the second, so anyone who can write in OUTDIR
+# could pre-plant the leaf path. Entropy makes the plant unguessable.
+rand_hex() {
+  # od with a fixed -N read terminates on both GNU and BSD; `tr </dev/urandom | head -c`
+  # silently returns nothing on macOS, which would drop us to the weaker fallback.
+  r="$(od -An -N8 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n')"
+  [ -n "$r" ] || r="$RANDOM$RANDOM$RANDOM$RANDOM"
+  printf '%s' "$r"
+}
+_file_mode() { stat -f %Lp "$1" 2>/dev/null || stat -c %a "$1" 2>/dev/null; }
+_file_uid()  { stat -f %u  "$1" 2>/dev/null || stat -c %u "$1" 2>/dev/null; }
+
+# The race only exists if OUTDIR is writable by someone other than root/you, and the
+# leaf-symlink trick only works if a component can be swapped. So vet the directory,
+# component by component, before anything is created inside it.
+check_outdir() {
+  d="$1"
+  [ -d "$d" ] || { warn "output dir '$d' is not a directory"; return 1; }
+  [ -L "$d" ] && { warn "output dir '$d' is a symlink"; return 1; }
+  myuid="$(id -u)"
+  allow="${SUDO_UID:-$myuid}"
+  # Check every ancestor, not just the leaf. A symlinked component only matters if
+  # someone else could have created it, which is exactly the case we reject here -
+  # and rejecting raw symlinks everywhere would also reject /var->/private/var on
+  # macOS and every legit path, so the trust test is write-access, not existence.
+  oldIFS="$IFS"; IFS='/'
+  walk=""
+  for comp in $d; do
+    [ -n "$comp" ] || continue
+    if [ -z "$walk" ]; then walk="/$comp"; else walk="$walk/$comp"; fi
+    [ -d "$walk" ] || continue
+    m="$(_file_mode "$walk")"
+    if [ -n "$m" ]; then
+      case "$m" in *[!0-7]*) : ;;
+        *)
+          if [ $(( 8#$m & 8#0002 )) -ne 0 ]; then
+            IFS="$oldIFS"
+            warn "world-writable path component: $walk (mode $m) - a local user could race the write"
+            return 1
+          fi
+          ;;
+      esac
+    fi
+    o="$(_file_uid "$walk")"
+    if [ -n "$o" ]; then
+      case "$o" in
+        0|"$allow"|"$myuid") : ;;
+        *)
+          IFS="$oldIFS"
+          warn "path component owned by uid $o, not root or you: $walk"
+          return 1
+          ;;
+      esac
+    fi
+  done
+  IFS="$oldIFS"
+  return 0
+}
+
 save_out() {
   src="$1"; pfx="$2"; sfx="$3"; SAVED=""
   [ -s "$src" ] || { note "nothing to save from $src"; return 1; }
-  if [ ! -d "$OUTDIR" ]; then
-    warn "output dir '$OUTDIR' is not a directory - keeping temp dir so the capture survives"
+  if ! check_outdir "$OUTDIR"; then
+    warn "refusing to write there - keeping the private temp dir so the capture survives"
     KEEP=1; return 1
   fi
-  out="$OUTDIR/$pfx.$(date -u +%Y%m%dT%H%M%SZ).$sfx"
-  # set -C makes the open O_EXCL: fails on an existing file AND on a symlink.
+  rnd="$(rand_hex)"
+  [ -n "$rnd" ] || rnd="$$${RANDOM}${RANDOM}"
+  out="$OUTDIR/$pfx.$(date -u +%Y%m%dT%H%M%SZ).$rnd.$sfx"
+  # set -C makes bash open with O_EXCL: fails on an existing file AND on a leaf symlink,
+  # and the path is not re-resolved after creation.
   if ! ( set -C; cat "$src" > "$out" ) 2>/dev/null; then
-    warn "could not create '$out' exclusively (exists, symlink, or unwritable) - keeping temp dir"
+    warn "could not create '$out' exclusively - keeping the private temp dir"
     KEEP=1; return 1
   fi
-  [ -n "${SUDO_UID:-}" ] && chown "$SUDO_UID:${SUDO_GID:-$SUDO_UID}" "$out" 2>/dev/null
+  # -h is the point here: if something did swap in a symlink in that window, change the
+  # link itself and never hand ownership of its target to another user.
+  if [ -n "${SUDO_UID:-}" ]; then
+    chown -h "$SUDO_UID:${SUDO_GID:-$SUDO_UID}" "$out" 2>/dev/null \
+      || warn "chown failed; file stays root:root 0600 - read it with sudo"
+  fi
   SAVED="$out"
-  note "saved $out  ($(ls -l "$out" 2>/dev/null | awk '{print $1}'))"
+  note "saved $out  ($(_file_mode "$out"))"
   return 0
 }
+# <<< out-helpers
 cleanup() {
   [ "$MON_MADE_BY_US" = 1 ] && [ -n "$MON" ] && iw dev "$MON" del >/dev/null 2>&1
   if [ "$KEEP" = 1 ]; then
@@ -239,8 +315,11 @@ if [ "$DO_TARGET" = 1 ] && [ -n "$SSID" ]; then
         save_out "$WORK/pmkid.pcapng" pmkid pcapng
         save_out "$WORK/hash.22000" hash 22000
         if [ -n "$SAVED" ]; then
+          # %q so a path containing a quote or a $ prints as a literal argument
+          # instead of becoming a command line someone pastes into a root shell.
+          qsaved="$(printf '%q' "$SAVED")"
           note "crack it offline (the M5 host is faster - Metal backend):"
-          note "  hashcat -m 22000 -a 0 '$SAVED' /usr/share/wordlists/rockyou.txt -r /usr/share/hashcat/rules/best64.rule"
+          note "  hashcat -m 22000 -a 0 $qsaved /usr/share/wordlists/rockyou.txt -r /usr/share/hashcat/rules/best64.rule"
         fi
       else
         warn "pcap written but no PMKID inside yet (router only emits it during an
