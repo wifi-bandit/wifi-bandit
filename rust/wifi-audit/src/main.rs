@@ -82,15 +82,46 @@ fn fixed_token(field: &str, set: &[&str]) -> String {
     String::new()
 }
 
-/// Escape control bytes before they reach a terminal. Every ESSID on the air, and every
-/// line echoed from wash/airodump, is attacker-chosen; this runs as root in your shell.
+/// One predicate for "this character must never reach a terminal or a record boundary",
+/// so sanitize() and the ESSID rejection cannot drift apart. Covers C0/C1 + DEL, the
+/// zero-width and bidi controls, line/paragraph separators, and the BOM. A lone
+/// U+202E (RIGHT-TO-LEFT OVERRIDE) is enough to make a hostile ESSID print as something
+/// other than what it is on your terminal.
+fn is_untrusted_ch(c: char) -> bool {
+    let u = c as u32;
+    u < 0x20
+        || (0x7f..=0x9f).contains(&u)
+        || (0x200b..=0x200f).contains(&u)
+        || (0x202a..=0x202e).contains(&u)
+        || u == 0x2028
+        || u == 0x2029
+        || (0x2066..=0x2069).contains(&u)
+        || u == 0xfeff
+        || (0xfff9..=0xfffb).contains(&u)
+}
+
 pub fn sanitize(s: &str) -> String {
-    s.chars()
-        .map(|c| match c {
-            c if (c as u32) < 0x20 || (0x7f..=0x9f).contains(&(c as u32)) => '.',
-            c => c,
-        })
-        .collect()
+    s.chars().map(|c| if is_untrusted_ch(c) { '.' } else { c }).collect()
+}
+
+/// Re-check the work dir before every write. The full fix (openat/mkdirat against a
+/// pinned fd) is not available to external tools that take pathnames, so this is the
+/// honest partial: refuse if it became a symlink, changed owner, or lost its 0700.
+fn verify_work_dir(w: &Path) -> Result<(), String> {
+    let md = fs::symlink_metadata(w).map_err(|e| format!("work dir {}: {e}", w.display()))?;
+    if md.file_type().is_symlink() {
+        return Err(format!("work dir {} became a symlink", w.display()));
+    }
+    if !md.is_dir() {
+        return Err(format!("work dir {} is not a directory", w.display()));
+    }
+    if md.uid() != uid() {
+        return Err(format!("work dir {} is now owned by uid {}", w.display(), md.uid()));
+    }
+    if md.mode() & 0o777 != 0o700 {
+        return Err(format!("work dir {} now has mode {:o}", w.display(), md.mode() & 0o777));
+    }
+    Ok(())
 }
 
 
@@ -143,9 +174,9 @@ pub fn parse_ap_row(line: &str) -> Option<Ap> {
     }
     let essid = String::from_utf8_lossy(&bytes[..idlen]).into_owned();
     // An SSID is 0-32 octets and may legally contain a newline, which would mint a
-    // second AP record out of the tail of this one when we later split on lines.
-    // Reject it: no real network puts control bytes in its name.
-    if essid.bytes().any(|b| b < 0x20 || b == 0x7f) {
+    // second AP record out of the tail of this one, or bidi controls that would spoof
+    // the terminal. Same predicate as sanitize(), so the two cannot disagree.
+    if essid.chars().any(is_untrusted_ch) {
         return None;
     }
 
@@ -439,14 +470,40 @@ wifi-audit - recon, feasibility verdict, then a menu of what actually applies
 
 // ----------------------------------------------------------------- verdict
 
-struct Verdict { name: &'static str, ok: bool, why: String }
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum State { Yes, No, Unknown }
 
-fn build_verdict(ap: &Ap, wps: &str, mfpc: &str, mfpr: &str) -> Vec<Verdict> {
+impl State {
+    fn label(self) -> &'static str {
+        match self {
+            State::Yes => "yes",
+            State::No => "no",
+            State::Unknown => "UNVERIFIED",
+        }
+    }
+}
+
+struct Verdict { name: &'static str, state: State, why: String }
+
+/// Three states, because two were not enough. The first draft wrote
+/// `ok: ap.akm != "SAE"`, so an EMPTY akm - no row, a rejected row, an unrecognised
+/// column - produced "yes": absence of evidence became permission to attack. Unknown
+/// is now its own state and the verdicts that depend on it refuse to guess.
+fn build_verdict(ap: &Ap, wps: &str, mfpr: &str) -> Vec<Verdict> {
+    let akm_known = !ap.akm.is_empty() && ap.akm != "unknown";
     let mut v = Vec::new();
     v.push(Verdict {
         name: "PMKID capture (no deauth)",
-        ok: ap.akm != "SAE",
-        why: if ap.akm == "SAE" {
+        state: if !akm_known {
+            State::Unknown
+        } else if ap.akm == "SAE" {
+            State::No
+        } else {
+            State::Yes
+        },
+        why: if !akm_known {
+            "AKM unverified - not offering an attack on the assumption that this is WPA2".into()
+        } else if ap.akm == "SAE" {
             "SAE/WPA3 in use - no PMKID is carried in EAPOL M1".into()
         } else {
             "WPA2-PSK: PMKID may be offered; M12E2 pairs are captured either way".into()
@@ -454,23 +511,29 @@ fn build_verdict(ap: &Ap, wps: &str, mfpc: &str, mfpr: &str) -> Vec<Verdict> {
     });
     v.push(Verdict {
         name: "Handshake via unicast deauth",
-        ok: mfpr != "yes",
+        state: match mfpr {
+            "yes" => State::No,
+            "no" => State::Yes,
+            _ => State::Unknown,
+        },
         why: match mfpr {
             "yes" => "PMF is REQUIRED - unauthenticated deauth frames will be dropped".into(),
             "no" => "PMF not required by this AP".into(),
-            _ => "PMF status unverified; WPA2-PSK APs usually leave it optional".into(),
+            _ => "PMF unverified (no tshark, or no RSN IE captured) - may still work".into(),
         },
     });
-    v.push(Verdict { name: "Offline dictionary crack", ok: true, why: "offline dictionary against captured digests".into() });
+    v.push(Verdict { name: "Offline dictionary crack", state: State::Yes, why: "offline dictionary against captured digests".into() });
     v.push(Verdict {
         name: "WPS PIN / Pixie Dust",
-        ok: wps == "yes",
-        why: if wps == "yes" { "WPS advertised - check lockout behaviour first".into() }
-             else { "AP does not advertise WPS - PIN brute and Pixie Dust are both unavailable".into() },
+        state: match wps { "yes" => State::Yes, "no" => State::No, _ => State::Unknown },
+        why: match wps {
+            "yes" => "WPS advertised - check lockout behaviour first".into(),
+            "no" => "AP does not advertise WPS - PIN brute and Pixie Dust are both unavailable".into(),
+            _ => "WPS state unknown (apt install reaver to check)".into(),
+        },
     });
-    v.push(Verdict { name: "Gateway surface (admin/UPnP)", ok: true, why: "gateway reachable through the guest's NAT uplink".into() });
-    v.push(Verdict { name: "Evil twin / captive portal", ok: true, why: "constructible; it will steal this Mac's own association".into() });
-    let _ = mfpc;
+    v.push(Verdict { name: "Gateway surface (admin/UPnP)", state: State::Yes, why: "gateway reachable through the guest's NAT uplink".into() });
+    v.push(Verdict { name: "Evil twin / captive portal", state: State::Yes, why: "constructible; it will steal this Mac's own association".into() });
     v
 }
 
@@ -488,7 +551,7 @@ fn print_verdict(v: &[Verdict]) {
     println!("\n  {:<3} {:<34} {:<10} {}", "#", "ATTACK CLASS", "VERDICT", "WHY");
     println!("  {:<3} {:<34} {:<10} {}", "-", "----------------------------------", "--------", "----");
     for (i, x) in v.iter().enumerate() {
-        println!("  {:<3} {:<34} {:<10} {}", i + 1, x.name, if x.ok { "yes" } else { "no" }, x.why);
+        println!("  {:<3} {:<34} {:<10} {}", i + 1, x.name, x.state.label(), x.why);
     }
     println!("\n       excluded by what the AP advertises, not by tool availability.");
 }
@@ -496,6 +559,7 @@ fn print_verdict(v: &[Verdict]) {
 // ----------------------------------------------------------------- actions
 
 fn capture_hashes(cfg: &Cfg, mon: &str, target: &str, work: &Path, tag: &str, secs: u64) -> io::Result<()> {
+    verify_work_dir(work).map_err(|e| io::Error::other(e))?;
     let raw = work.join(format!("{tag}.pcapng"));
     let _ = fs::remove_file(&raw); // hcxdumptool refuses to overwrite
     let (out, err) = run("hcxdumptool", &["-i", mon, &format!("-c{}a", cfg.chan), "-w", raw.to_str().unwrap(), "--rds=2", "-t", "4"], secs);
@@ -691,7 +755,8 @@ fn main() {
     if !csv.exists() {
         bail(nm_was, &work, 1, "airodump produced no CSV");
     }
-    let (aps, stas) = parse_airodump_csv(&fs::read_to_string(&csv).unwrap_or_default());
+    let csv_text = fs::read_to_string(&csv).unwrap_or_default();
+    let (aps, stas) = parse_airodump_csv(&csv_text);
     println!("       {} BSSs in range", aps.len());
 
     println!("\n\x1b[1m3. target\x1b[0m");
@@ -712,9 +777,18 @@ fn main() {
     } else {
         bail(nm_was, &work, 2, "give me --ssid or --bssid");
     };
-    let ap = aps.iter().find(|a| a.bssid == target).cloned().unwrap_or(Ap {
-        bssid: target.clone(), channel: cfg.chan, privacy: String::new(), cipher: String::new(),
-        akm: String::new(), signal: None, essid: String::new(),
+    // "unknown" is a value, not an empty string: an absent or rejected row must never
+    // read as "this is WPA2". The verdicts that depend on it go to UNVERIFIED instead.
+    let ap = aps.iter().find(|a| a.bssid == target).cloned().unwrap_or_else(|| {
+        if csv_text.to_lowercase().contains(&target) {
+            println!("  [WARN] a row for {target} exists in the survey but FAILED validation");
+            println!("         (control bytes in the SSID, or a disagreeing ID-length).");
+            println!("         Security attributes are unverified, not benign.");
+        }
+        Ap {
+            bssid: target.clone(), channel: cfg.chan, privacy: "unknown".into(),
+            cipher: "unknown".into(), akm: "unknown".into(), signal: None, essid: "unknown".into(),
+        }
     });
     let clients: Vec<String> = stas.iter().filter(|(_, b)| *b == target).map(|(m, _)| m.clone()).collect();
     println!("ESSID     : [{}]", sanitize(&ap.essid));
@@ -725,6 +799,7 @@ fn main() {
 
     println!("\n\x1b[1m4. advertised capabilities\x1b[0m");
     let mut wps = "no".to_string();
+    if !which("wash") { wps = "unknown".into(); }
     if which("wash") {
         let (o, _) = run("wash", &["-i", &mon, "-a", "-2", "-n", "3"], 30);
         if let Some(l) = o.lines().find(|l| l.split_whitespace().next().map(|c| normalize_mac(c).unwrap_or_default()) == Some(target.clone())) {
@@ -732,8 +807,6 @@ fn main() {
             println!("       {}", sanitize(l));
             if l.contains("Yes") || l.contains("v1.0") || l.contains("v2.0") { wps = "yes".into(); }
         }
-    } else {
-        println!("WPS       : unknown (apt install reaver)");
     }
     println!("WPS       : {wps}");
 
@@ -760,7 +833,7 @@ fn main() {
     }
 
     println!("\n\x1b[1m5. what is actually possible here\x1b[0m");
-    let verdicts = build_verdict(&ap, &wps, &mfpc, &mfpr);
+    let verdicts = build_verdict(&ap, &wps, &mfpr);
     print_verdict(&verdicts);
 
     println!("\n\x1b[1m6. choose\x1b[0m");
@@ -901,6 +974,32 @@ mod tests {
         let _ = fs::remove_dir_all(&w);
         let _ = fs::remove_file(&fake);
         let _ = fs::remove_dir_all(&out);
+    }
+
+    #[test]
+    fn an_unverified_akm_does_not_authorise_pmkid() {
+        // the fail-open this replaced: `ok: ap.akm != "SAE"` returned true for an empty
+        // or rejected row, so no data at all produced a permission to attack
+        let ap = Ap {
+            bssid: "02:00:5e:10:00:a1".into(), channel: 1, privacy: "unknown".into(),
+            cipher: "unknown".into(), akm: "unknown".into(), signal: None, essid: "unknown".into(),
+        };
+        let v = build_verdict(&ap, "no", "unknown");
+        assert_eq!(v[0].state, State::Unknown, "PMKID must not be offered on an unknown AKM");
+        assert_eq!(v[1].state, State::Unknown, "deauth must not be promised on unknown PMF");
+        let wpa2 = Ap { privacy: "WPA2".into(), akm: "PSK".into(), ..ap };
+        let v2 = build_verdict(&wpa2, "no", "no");
+        assert_eq!(v2[0].state, State::Yes);
+        assert_eq!(v2[1].state, State::Yes);
+    }
+
+    #[test]
+    fn bidi_controls_are_rejected_and_sanitised() {
+        let line = format!("02:00:5E:10:00:A1, a, b,  1, 195, WPA2, CCMP, PSK, -36, 8, 11, 0, 4, AB\u{202e}C, ");
+        let (aps, _) = parse_airodump_csv(&csv(&[line.as_str()]));
+        assert!(aps.is_empty(), "a bidi override inside the SSID must reject the row");
+        assert!(!sanitize("\u{202e}evil\u{2066}").contains('\u{202e}'));
+        assert!(!sanitize("\u{202e}evil\u{2066}").contains('\u{2066}'));
     }
 
     #[test]
