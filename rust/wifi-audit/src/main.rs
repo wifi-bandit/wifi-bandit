@@ -378,7 +378,11 @@ fn restore_network(was_running: bool) {
 /// what matters is the ownership and write bits of the resolved chain.
 fn check_private_ancestry(p: &Path) -> Result<(), String> {
     let me = uid();
-    let mut cur = Some(p);
+    // Canonicalize FIRST, then walk. Walking the lexical parents of "/run" goes
+    // /run -> / and never inspects /var, which is the real parent of the resolved
+    // /var/run - so a writable /var would pass this check while breaking its premise.
+    let canon = fs::canonicalize(p).map_err(|e| format!("{}: {e}", p.display()))?;
+    let mut cur = Some(canon.as_path());
     while let Some(d) = cur {
         let md = fs::metadata(d).map_err(|e| format!("{}: {e}", d.display()))?;
         if md.mode() & 0o022 != 0 {
@@ -1054,6 +1058,29 @@ mod tests {
         assert!(aps.is_empty(), "a bidi override inside the SSID must reject the row");
         assert!(!sanitize("\u{202e}evil\u{2066}").contains('\u{202e}'));
         assert!(!sanitize("\u{202e}evil\u{2066}").contains('\u{2066}'));
+    }
+
+    #[test]
+    fn ancestry_is_judged_on_the_resolved_chain() {
+        // The real case is /run -> /var/run: the lexical parent of /run is /, so a
+        // writable /var would never be seen. Simulated here with a symlink whose
+        // lexical ancestry is clean but whose resolved grandparent is 0777.
+        let home = PathBuf::from(env::var("HOME").unwrap_or_else(|_| ".".into()));
+        let base = home.join(format!("wifi-audit-res-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let _ = DirBuilder::new().mode(0o700).create(&base);
+        let outer = base.join("outer");
+        let _ = DirBuilder::new().mode(0o777).create(&outer);
+        let target = outer.join("target");
+        let _ = DirBuilder::new().mode(0o700).create(&target);
+        let privdir = base.join("priv");
+        let _ = DirBuilder::new().mode(0o700).create(&privdir);
+        let link = privdir.join("link");
+        let _ = fs::remove_file(&link);
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(check_private_ancestry(&link).is_err(),
+                "resolved grandparent {} is 0777 and must be refused", outer.display());
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
