@@ -115,10 +115,26 @@ pub fn akm_suites(suites: &str) -> Suites {
         let t = tok.trim().to_ascii_lowercase();
         let idx = match t.rfind(':') {
             Some(i) => i,
-            None => continue, // not an OUI:selector token (e.g. a bare "(SAE)" annotation)
+            None => {
+                // a bare selector with no OUI cannot be placed in the IEEE table; treat it as
+                // unknown rather than assuming it is the 00-0f-ac value it resembles.
+                if !t.is_empty() && t.chars().all(|c| c.is_ascii_digit()) {
+                    s.unknown = true;
+                }
+                continue;
+            }
         };
         let digits: String = t[idx + 1..].chars().take_while(|c| c.is_ascii_digit()).collect();
         if digits.is_empty() {
+            continue;
+        }
+        // The selector number ONLY has the IEEE meaning below when the OUI is 00-0F-AC.
+        // Other OUIs reuse the same number space for different suites (e.g. Wi-Fi Alliance
+        // 00-50-F2 legacy WPA), so a crafted "00-50-f2:2" must NOT read as PSK. Anything
+        // whose OUI is not 00-0f-ac is unknown, never a confident psk/sae/eap/owe.
+        let oui: String = t[..idx].chars().filter(|c| *c != ':' && *c != '-' && !c.is_whitespace()).collect();
+        if oui != "000fac" {
+            s.unknown = true;
             continue;
         }
         match digits.as_str() {
@@ -1275,7 +1291,13 @@ fn main() {
         let rs: Vec<&str> = rsn_akm.iter().map(|s| s.as_str()).collect();
         akm_check(&ap.raw_akm, &rs, akm_decoder_failed, &akm_err)
     } else {
-        Akd::Confident(classify_akm(&ap.raw_akm))
+        // No tshark means the RSN cross-check DID NOT RUN. That is the same epistemic state as
+        // a failed decode, not a verified one - so it is reported UNVERIFIED (the AKM-gated
+        // verdicts stay closed) rather than Confident. Sibling-path parity with akm_check.
+        Akd::Unverified(
+            classify_akm(&ap.raw_akm),
+            "tshark not available - RSN cross-check did not run; posture from the airodump column only".into(),
+        )
     };
     let akm = akmverdict.akm();
     let akm_note = match &akmverdict {
@@ -1487,6 +1509,14 @@ mod tests {
         let s = akm_suites("00-0f-ac:2, 00-0f-ac:99");
         assert!(s.psk && s.unknown);
         assert_eq!(suites_to_akm(s), Akm::Unknown, "an unrecognised suite is never assumed benign");
+        // the selector number is ONLY meaningful under OUI 00-0F-AC. Wi-Fi Alliance legacy
+        // WPA uses 00-50-F2 and reuses the numbers, so "00-50-f2:2" must NOT read as PSK.
+        let alien = akm_suites("00-50-f2:2");
+        assert!(alien.unknown && !alien.psk && !alien.sae, "non-00-0f-ac OUI must be unknown");
+        // a bare selector with no OUI cannot be placed either
+        assert!(akm_suites("8").unknown, "a selector with no OUI is not assumed SAE");
+        // colon-separated OUI still recognised
+        assert!(akm_suites("00:0f:ac:8").sae, "OUI separator style must not break recognition");
     }
 
     #[test]
