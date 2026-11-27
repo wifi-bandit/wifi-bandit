@@ -105,43 +105,40 @@ pub struct Suites {
     pub unknown: bool,
 }
 
-/// Parse tshark's `wlan.rsn.akm.suite` value ("00-0f-ac:8", possibly a comma-separated list,
-/// possibly annotated like "00-0f-ac:8 (SAE)"). Selector numbers are IEEE 802.11-2020
-/// Table 9-170 (OUI 00-0F-AC). An unlisted number sets `unknown` rather than being ignored,
-/// so a future SAE variant can never silently read as "WPA2, go crack it".
-pub fn akm_suites(suites: &str) -> Suites {
+/// Parse tshark's `wlan.rsn.akms` value. Verified against tshark 4.6.10 `-T fields -e`:
+/// it renders each AKM suite selector as a DECIMAL integer equal to `(OUI << 8) | type`
+/// (00-0f-ac:8 SAE -> 1027080; 00-0f-ac:2 PSK -> 1027074), and multiple suites comma-joined
+/// ("1027080,1027074"). It is NOT the "00-0f-ac:8" string the field shows in the GUI - coding
+/// against that string was a silent no-op (the reviewer's dead-control class). So we decode
+/// the integer here: OUI = v>>8, selector = v&0xff, and the selector only means what the IEEE
+/// table says when the OUI is exactly 00-0F-AC. Foreign OUIs reuse the number space (e.g.
+/// Wi-Fi Alliance 00-50-F2 legacy WPA), so they are `unknown`, never a guessed psk/sae.
+pub fn akm_suites(field: &str) -> Suites {
     let mut s = Suites::default();
-    for tok in suites.split(|c| c == ',' || c == ' ' || c == ';' || c == '/' || c == '\t') {
-        let t = tok.trim().to_ascii_lowercase();
-        let idx = match t.rfind(':') {
-            Some(i) => i,
-            None => {
-                // a bare selector with no OUI cannot be placed in the IEEE table; treat it as
-                // unknown rather than assuming it is the 00-0f-ac value it resembles.
-                if !t.is_empty() && t.chars().all(|c| c.is_ascii_digit()) {
-                    s.unknown = true;
-                }
+    for tok in field.split(|c| c == ',' || c == ' ' || c == ';' || c == '/' || c == '\t') {
+        let t = tok.trim();
+        if t.is_empty() {
+            continue;
+        }
+        let v: u32 = match t.parse() {
+            Ok(v) => v,
+            // a non-numeric rendering we did not anticipate -> unknown, never a guess
+            Err(_) => {
+                s.unknown = true;
                 continue;
             }
         };
-        let digits: String = t[idx + 1..].chars().take_while(|c| c.is_ascii_digit()).collect();
-        if digits.is_empty() {
-            continue;
-        }
-        // The selector number ONLY has the IEEE meaning below when the OUI is 00-0F-AC.
-        // Other OUIs reuse the same number space for different suites (e.g. Wi-Fi Alliance
-        // 00-50-F2 legacy WPA), so a crafted "00-50-f2:2" must NOT read as PSK. Anything
-        // whose OUI is not 00-0f-ac is unknown, never a confident psk/sae/eap/owe.
-        let oui: String = t[..idx].chars().filter(|c| *c != ':' && *c != '-' && !c.is_whitespace()).collect();
-        if oui != "000fac" {
+        let oui = v >> 8;
+        let sel = (v & 0xff) as u32;
+        if oui != 0x000f_ac {
             s.unknown = true;
             continue;
         }
-        match digits.as_str() {
-            "2" | "4" | "6" | "19" | "20" => s.psk = true, // PSK, FT-PSK, PSK-SHA256/384, FT-PSK-SHA256
-            "8" | "9" | "24" | "25" => s.sae = true,        // SAE, FT-SAE, SAE group-dependent (SHA-384)
-            "18" => s.owe = true,                           // Opportunistic Wireless Encryption
-            "1" | "3" | "7" | "10" | "11" | "12" | "13" | "14" | "15" | "16" | "17" | "22" | "23" => {
+        match sel {
+            2 | 4 | 6 | 19 | 20 => s.psk = true, // PSK, FT-PSK, PSK-SHA256/384, FT-PSK-SHA256
+            8 | 9 | 24 | 25 => s.sae = true,      // SAE, FT-SAE, SAE group-dependent (SHA-384)
+            18 => s.owe = true,                   // Opportunistic Wireless Encryption
+            1 | 3 | 7 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | 22 | 23 => {
                 s.eap = true // 802.1X family, FT variants, Suite-B
             }
             _ => s.unknown = true, // anything not confidently placed -> unknown, NOT "no SAE"
@@ -1256,9 +1253,9 @@ fn main() {
         // RSN AKM suite list - KEEP EVERY CAPTURED FRAME, not just the first. One unauthenticated
         // beacon carrying the target MAC must not decide the posture (fail-open class). stderr is
         // captured so a wrong field name / tshark error becomes a LOUD UNVERIFIED instead of
-        // silently trusting the airodump column. If this keeps failing, confirm the field on the
-        // box with:  tshark -G fields | grep -i 'rsn.*akm'   (the exact short name varies).
-        let (ao, ae) = run("tshark", &["-i", &mon, "-Y", &filt, "-T", "fields", "-e", "wlan.rsn.akm.suite"], 15);
+        // silently trusting the airodump column. Field name and numeric rendering verified on
+        // tshark 4.6.10: `wlan.rsn.akms` yields (OUI<<8)|selector as a decimal, comma-joined.
+        let (ao, ae) = run("tshark", &["-i", &mon, "-Y", &filt, "-T", "fields", "-e", "wlan.rsn.akms"], 15);
         rsn_akm = ao.lines().map(|l| l.to_string()).collect();
         let any_parsed = rsn_akm.iter().any(|l| akm_suites(l) != Suites::default());
         akm_decoder_failed = !any_parsed && !ae.trim().is_empty();
@@ -1500,38 +1497,38 @@ mod tests {
 
     #[test]
     fn suites_parse_the_ie_and_treat_unknown_conservatively() {
-        assert_eq!(suites_to_akm(akm_suites("00-0f-ac:2, 00-0f-ac:8")), Akm::Transition);
-        assert_eq!(suites_to_akm(akm_suites("00-0f-ac:8 (SAE)")), Akm::Sae);
+        // Verified real tshark 4.6.10 `-T fields -e wlan.rsn.akms` output: decimal
+        // (OUI<<8)|selector, comma-joined. PSK=1027074, SAE=1027080.
+        assert_eq!(suites_to_akm(akm_suites("1027074, 1027080")), Akm::Transition);
+        assert_eq!(suites_to_akm(akm_suites("1027080")), Akm::Sae);
+        assert_eq!(suites_to_akm(akm_suites("1027074")), Akm::PsK);
         // PSK-SHA384 (19/20) is PSK, SAE-SHA384 (24/25) is SAE
-        assert!(akm_suites("00-0f-ac:19").psk && akm_suites("00-0f-ac:20").psk);
-        assert!(akm_suites("00-0f-ac:24").sae && akm_suites("00-0f-ac:25").sae);
-        // an unlisted number next to PSK must NOT silently read as "WPA2, go crack it"
-        let s = akm_suites("00-0f-ac:2, 00-0f-ac:99");
+        assert!(akm_suites("1027091").psk && akm_suites("1027092").psk);
+        assert!(akm_suites("1027096").sae && akm_suites("1027097").sae);
+        // an unlisted selector (99) next to PSK must NOT silently read as "WPA2, go crack it"
+        let s = akm_suites("1027074, 1027171");
         assert!(s.psk && s.unknown);
         assert_eq!(suites_to_akm(s), Akm::Unknown, "an unrecognised suite is never assumed benign");
-        // the selector number is ONLY meaningful under OUI 00-0F-AC. Wi-Fi Alliance legacy
-        // WPA uses 00-50-F2 and reuses the numbers, so "00-50-f2:2" must NOT read as PSK.
-        let alien = akm_suites("00-50-f2:2");
+        // a foreign OUI reuses the number space: 00-50-f2:2 = 5304834 must NOT read as PSK
+        let alien = akm_suites("5304834");
         assert!(alien.unknown && !alien.psk && !alien.sae, "non-00-0f-ac OUI must be unknown");
-        // a bare selector with no OUI cannot be placed either
-        assert!(akm_suites("8").unknown, "a selector with no OUI is not assumed SAE");
-        // colon-separated OUI still recognised
-        assert!(akm_suites("00:0f:ac:8").sae, "OUI separator style must not break recognition");
+        // a non-numeric token (unexpected rendering) is unknown, never a guess
+        assert!(akm_suites("00-0f-ac:8").unknown, "the GUI colon form is not what -e emits; must not parse as SAE");
     }
 
     #[test]
     fn a_single_frame_cannot_flip_the_posture() {
         // column says PSK, frames unanimously say SAE -> contradiction -> UNVERIFIED
-        assert!(matches!(akm_check("PSK", &["00-0f-ac:8", "00-0f-ac:8"], false, ""), Akd::Unverified(Akm::Unknown, _)),
+        assert!(matches!(akm_check("PSK", &["1027080", "1027080"], false, ""), Akd::Unverified(Akm::Unknown, _)),
             "column-vs-IE contradiction must be unverified");
         // frames disagree with EACH OTHER -> UNVERIFIED (rogue beaconing the same MAC)
-        assert!(matches!(akm_check("", &["00-0f-ac:2", "00-0f-ac:8"], false, ""), Akd::Unverified(Akm::Unknown, _)));
+        assert!(matches!(akm_check("", &["1027074", "1027080"], false, ""), Akd::Unverified(Akm::Unknown, _)));
         // decoder failed (bad field name / no permission) -> loud UNVERIFIED, never silent CSV trust
         assert!(matches!(akm_check("PSK", &[], true, "Some fields aren't valid"), Akd::Unverified(Akm::Unknown, _)),
             "a failed cross-check must not fall back to the column as if it ran");
         // frames agree with the column -> Confident
-        assert_eq!(akm_check("PSK", &["00-0f-ac:2", "00-0f-ac:2"], false, ""), Akd::Confident(Akm::PsK));
-        let t = akm_check("PSK/SAE", &["00-0f-ac:2, 00-0f-ac:8"], false, "");
+        assert_eq!(akm_check("PSK", &["1027074", "1027074"], false, ""), Akd::Confident(Akm::PsK));
+        let t = akm_check("PSK/SAE", &["1027074, 1027080"], false, "");
         assert_eq!(t, Akd::Confident(Akm::Transition));
         // and a confirmed-transition AP's verdict really is Yes/Yes
         let v = build_verdict("no", "no", Akm::Transition, None);
