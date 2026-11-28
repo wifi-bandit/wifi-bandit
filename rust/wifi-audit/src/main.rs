@@ -471,6 +471,54 @@ pub fn scope_22000(text: &str, ap_mac: &str) -> Vec<String> {
         .collect()
 }
 
+// ----------------------------------------------------------------- JSON (machine read)
+
+/// Escape a string for JSON *content* (the part between quotes). A hostile ESSID is
+/// air-borne attacker bytes and must never break out of its quoted value to inject JSON
+/// structure: quote, backslash, every control byte (0x00-0x1f) and DEL are escaped.
+/// Printable UTF-8 passes through raw (JSON allows it); the parser already made the field
+/// lossy-valid UTF-8. Without this, an AP named `x","admin":1` would forge a field.
+pub fn json_escape(s: &str) -> String {
+    let mut o = String::with_capacity(s.len() + 2);
+    for c in s.chars() {
+        match c {
+            '"' => o.push_str("\\\""),
+            '\\' => o.push_str("\\\\"),
+            '\n' => o.push_str("\\n"),
+            '\r' => o.push_str("\\r"),
+            '\t' => o.push_str("\\t"),
+            '\u{8}' => o.push_str("\\b"),
+            '\u{c}' => o.push_str("\\f"),
+            c if (c as u32) < 0x20 || c == '\u{7f}' => o.push_str(&format!("\\u{:04x}", c as u32)),
+            c => o.push(c),
+        }
+    }
+    o
+}
+
+/// One AP as a JSON object. `bssid` is normalize_mac-validated hex (safe literal); every
+/// beacon-derived text field (privacy/cipher/akm/raw_akm/essid) goes through json_escape.
+pub fn ap_to_json(a: &Ap, clients: usize) -> String {
+    let sig = match a.signal { Some(v) => v.to_string(), None => "null".to_string() };
+    format!(
+        "{{\"bssid\":\"{}\",\"channel\":{},\"privacy\":\"{}\",\"cipher\":\"{}\",\"akm\":\"{}\",\"raw_akm\":\"{}\",\"signal\":{},\"essid\":\"{}\",\"clients\":{}}}",
+        a.bssid, a.channel,
+        json_escape(&a.privacy), json_escape(&a.cipher),
+        json_escape(&a.akm), json_escape(&a.raw_akm),
+        sig, json_escape(&a.essid), clients
+    )
+}
+
+/// Full survey as `{"aps":[...]}`. Client count = stations whose BSSID column equals this AP,
+/// using the same association join the interactive view relies on.
+pub fn aps_to_json(aps: &[Ap], stas: &[(String, String)]) -> String {
+    let items: Vec<String> = aps.iter().map(|a| {
+        let c = stas.iter().filter(|(_, b)| *b == a.bssid).count();
+        ap_to_json(a, c)
+    }).collect();
+    format!("{{\"aps\":[{}]}}", items.join(","))
+}
+
 // ----------------------------------------------------------------- filesystem
 
 /// Owner-only, never through an existing path or a symlink, never a predictable name.
@@ -746,6 +794,7 @@ struct Cfg {
     parse_csv: PathBuf,
     auto: String,
     wordlist: String,
+    json: bool,
 }
 
 fn value_at(args: &[String], at: usize, k: &str) -> Result<String, String> {
@@ -770,6 +819,7 @@ fn parse_args() -> Result<Cfg, String> {
             "--parse-csv" => { c.parse_csv = PathBuf::from(value_at(&args, i - 1, "--parse-csv")?); i += 1; }
             "--auto" => { c.auto = value_at(&args, i - 1, "--auto")?; i += 1; }
             "--wordlist" => { c.wordlist = value_at(&args, i - 1, "--wordlist")?; i += 1; }
+            "--json" => c.json = true,
             "--keep-raw" => c.keep_raw = true,
             "-h" | "--help" => { print!("{HELP}"); std::process::exit(0); }
             other => return Err(format!("unknown arg: {other}")),
@@ -799,6 +849,7 @@ wifi-audit - recon, feasibility verdict, then a menu of what actually applies
   --out DIR         where scoped hashes go (default ~/captures); vetted, 0600
   --keep-raw        also keep the CHANNEL-WIDE pcap (contains neighbours' frames)
   --auto N          run menu item N and exit
+  --json            print the survey as JSON and exit (for the GUI; works with --parse-csv)
   --wordlist FILE   wordlist for the dictionary attack (action 3);
                     default: /usr/share/wordlists/rockyou.txt
   --parse-csv FILE  resolve a target from a saved survey: no radio, no root
@@ -1106,7 +1157,8 @@ fn main() {
             Ok(t) => t,
             Err(e) => { eprintln!("cannot read {}: {e}", cfg.parse_csv.display()); std::process::exit(2); }
         };
-        let (aps, _) = parse_airodump_csv(&text);
+        let (aps, stas) = parse_airodump_csv(&text);
+        if cfg.json { println!("{}", aps_to_json(&aps, &stas)); std::process::exit(0); }
         if !cfg.bssid.is_empty() {
             println!("pinned: {}", cfg.bssid);
             std::process::exit(0);
@@ -1183,6 +1235,14 @@ fn main() {
     let csv_text = fs::read_to_string(&csv).unwrap_or_default();
     let (aps, stas) = parse_airodump_csv(&csv_text);
     println!("       {} BSSs in range", aps.len());
+    // machine mode: emit the survey as JSON and leave cleanly. The radio was opened, so the
+    // exit path must still restore NetworkManager (the lease) and drop the temp work dir.
+    if cfg.json {
+        println!("{}", aps_to_json(&aps, &stas));
+        restore_network(nm_was);
+        let _ = fs::remove_dir_all(&work);
+        std::process::exit(0);
+    }
 
     println!("\n\x1b[1m3. target\x1b[0m");
     let target = if !cfg.bssid.is_empty() {
@@ -1431,6 +1491,43 @@ mod tests {
         assert_eq!(sanitize("\x1b]0;evil\x07"), ".]0;evil.");
         assert_eq!(sanitize("plain"), "plain");
         assert!(!sanitize("\x1b[2J\x1b[H").contains('\x1b'), "no ESC may survive to a root terminal");
+    }
+
+    #[test]
+    fn json_escape_never_lets_an_essid_break_out() {
+        assert_eq!(json_escape("plain"), "plain");
+        assert_eq!(json_escape("a\"b"), "a\\\"b");
+        assert_eq!(json_escape("a\\b"), "a\\\\b");
+        assert_eq!(json_escape("line\nbrk"), "line\\nbrk");
+        assert_eq!(json_escape("tab\there"), "tab\\there");
+        // a raw control byte and DEL must become \uXXXX, never a literal (which would be
+        // invalid JSON and could desync a parser).
+        assert_eq!(json_escape("\u{1}"), "\\u0001");
+        assert_eq!(json_escape("\u{7f}"), "\\u007f");
+        // the injection case: an AP named to forge a JSON field must stay inert text.
+        let evil = json_escape("x\",\"admin\":1");
+        assert_eq!(evil, "x\\\",\\\"admin\\\":1");
+    }
+
+    #[test]
+    fn aps_to_json_shape_and_client_count() {
+        let a = Ap {
+            bssid: "02:00:5e:10:00:a1".into(), channel: 1, privacy: "WPA2".into(),
+            cipher: "CCMP".into(), akm: "PSK".into(), raw_akm: "PSK/SAE".into(),
+            signal: Some(-36), essid: "LAB_WIFI_ROUTER_2.4".into(),
+        };
+        let stas = vec![
+            ("aa:bb:cc:dd:ee:ff".to_string(), "02:00:5e:10:00:a1".to_string()),
+            ("11:22:33:44:55:66".to_string(), "02:00:5e:10:00:a1".to_string()),
+        ];
+        let j = aps_to_json(&[a.clone()], &stas);
+        assert!(j.starts_with("{\"aps\":[{") && j.ends_with("}]}"), "well-formed wrapper: {j}");
+        assert!(j.contains("\"bssid\":\"02:00:5e:10:00:a1\""));
+        assert!(j.contains("\"raw_akm\":\"PSK/SAE\"")); // transition half preserved
+        assert!(j.contains("\"clients\":2")); // both stations associate to this BSSID
+        // unknown signal -> JSON null, not the string "None"
+        let no_sig = Ap { signal: None, ..a };
+        assert!(ap_to_json(&no_sig, 0).contains("\"signal\":null"));
     }
 
     #[test]
