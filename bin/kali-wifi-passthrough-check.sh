@@ -339,8 +339,22 @@ if [ "$SEEN" -gt 0 ]; then
     # count CHARACTERS, so a multibyte ESSID (e.g. "AÉ") desyncs idlen from the byte offset
     # and could swallow the comma separator into the name -> wrong-target selection. C locale
     # forces byte semantics so this matcher is identical to the Rust parser on any awk/gawk.
-    MATCHES="$(LC_ALL=C awk -F, -v s="$SSID" '
-      BEGIN { ap = 1 }
+    # Pass SSID via the ENVIRONMENT, not -v: awk -v performs BACKSLASH-ESCAPE processing on
+    # its value, so an SSID containing a literal '\' or "\t" would be mangled before matching
+    # (another parser differential vs Rust, which reads the bytes literally). ENVIRON is raw.
+    # Also mirror Rust's control-byte gate: parse_ap_row REJECTS any row whose ESSID contains
+    # C0/C1/DEL/bidi/zero-width/line-separator/BOM bytes. Without the same rejection here the
+    # shell path could accept a row the Rust parser refuses -> the two disagree on the target.
+    MATCHES="$(SSID="$SSID" LC_ALL=C awk -F, '
+      BEGIN { ap = 1; s = ENVIRON["SSID"] }
+      function untrusted(e) {
+        if (e ~ /[\000-\037\177]/) return 1                    # C0 + DEL
+        if (e ~ /\302[\200-\237]/) return 1                    # C1 (U+0080-009F) UTF-8
+        if (e ~ /\342\200[\213-\217]/) return 1                # zero-width + LRM/RLM  U+200B-200F
+        if (e ~ /\342\200[\250-\256]/) return 1                # line/para sep + bidi embedding U+2028-202E
+        if (e ~ /\357\273\277/) return 1                       # BOM U+FEFF
+        return 0
+      }
       /^$/ || /Station MAC/ { ap = 0 }
       ap && length($1) == 17 && $1 ~ /^[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:/ {
         idlen = $13 + 0
@@ -352,6 +366,7 @@ if [ "$SEEN" -gt 0 ]; then
         after = substr(ess, idlen + 1, 1)
         if (after != "" && after != " " && after != ",") next  # boundary must be pad/sep
         e = substr(ess, 1, idlen)
+        if (untrusted(e)) next                    # parity with Rust parse_ap_row
         if (e == s) print $1
       }' "$APCSV" | sort -u)"
     N="$(printf '%s\n' "$MATCHES" | grep -c ':')"
