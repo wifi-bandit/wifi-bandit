@@ -496,15 +496,20 @@ pub fn json_escape(s: &str) -> String {
     o
 }
 
-/// One AP as a JSON object. `bssid` is normalize_mac-validated hex (safe literal); every
-/// beacon-derived text field (privacy/cipher/akm/raw_akm/essid) goes through json_escape.
+/// One AP as a JSON object. `bssid` is normalize_mac-validated hex (safe literal);
+/// `privacy`/`cipher`/`akm` are fixed_token outputs (a constrained vocabulary). `raw_akm`
+/// is the raw AKM column and is NOT control-validated at parse time the way the ESSID is,
+/// so it is neutralised with sanitize() (the file's own is_untrusted_ch predicate) BEFORE
+/// json_escape - otherwise a bidi/zero-width/BOM byte would cross the JSON record boundary
+/// raw, which the display and ESSID paths refuse to allow. Sanitize kills the untrusted set;
+/// json_escape then handles the structural quote/backslash a hostile AKM could still contain.
 pub fn ap_to_json(a: &Ap, clients: usize) -> String {
     let sig = match a.signal { Some(v) => v.to_string(), None => "null".to_string() };
     format!(
         "{{\"bssid\":\"{}\",\"channel\":{},\"privacy\":\"{}\",\"cipher\":\"{}\",\"akm\":\"{}\",\"raw_akm\":\"{}\",\"signal\":{},\"essid\":\"{}\",\"clients\":{}}}",
         a.bssid, a.channel,
         json_escape(&a.privacy), json_escape(&a.cipher),
-        json_escape(&a.akm), json_escape(&a.raw_akm),
+        json_escape(&a.akm), json_escape(&sanitize(&a.raw_akm)),
         sig, json_escape(&a.essid), clients
     )
 }
@@ -1232,7 +1237,15 @@ fn main() {
     if !csv.exists() {
         bail(nm_was, &work, 1, "airodump produced no CSV");
     }
-    let csv_text = fs::read_to_string(&csv).unwrap_or_default();
+    // Read BYTES then lossy-decode the whole file: read_to_string would Err on the first
+    // invalid-UTF-8 byte, so a single hostile row could blank the entire survey, and
+    // unwrap_or_default() turned that into an empty scan reported as success (exit 0).
+    // This matches parse_ap_row's per-field lossy design and never exits 0 on a real error.
+    let csv_bytes = match fs::read(&csv) {
+        Ok(b) => b,
+        Err(e) => bail(nm_was, &work, 1, &format!("cannot read survey CSV: {e}")),
+    };
+    let csv_text = String::from_utf8_lossy(&csv_bytes).into_owned();
     let (aps, stas) = parse_airodump_csv(&csv_text);
     println!("       {} BSSs in range", aps.len());
     // machine mode: emit the survey as JSON and leave cleanly. The radio was opened, so the
@@ -1526,8 +1539,16 @@ mod tests {
         assert!(j.contains("\"raw_akm\":\"PSK/SAE\"")); // transition half preserved
         assert!(j.contains("\"clients\":2")); // both stations associate to this BSSID
         // unknown signal -> JSON null, not the string "None"
-        let no_sig = Ap { signal: None, ..a };
+        let no_sig = Ap { signal: None, ..a.clone() };
         assert!(ap_to_json(&no_sig, 0).contains("\"signal\":null"));
+        // raw_akm is the only beacon field not control-validated at parse time; the JSON
+        // output must neutralise untrusted bytes (bidi/zero-width/BOM) the same way the
+        // display + ESSID paths do, and still escape a hostile quote/backslash.
+        let hostile = Ap { raw_akm: "PSK\u{202e}\"x".into(), ..a };
+        let hj = ap_to_json(&hostile, 0);
+        assert!(!hj.contains('\u{202e}'), "bidi override must not cross the JSON boundary raw");
+        assert!(hj.contains("\\\""), "a quote in raw_akm must still be JSON-escaped");
+        assert!(hj.contains("\"raw_akm\":\"PSK."), "untrusted char neutralised by sanitize");
     }
 
     #[test]

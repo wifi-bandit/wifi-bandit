@@ -334,7 +334,12 @@ if [ "$SEEN" -gt 0 ]; then
     # re-join 14..NF, strip exactly one leading pad, take ID-length bytes, and REQUIRE the
     # byte just past ID-length to be pad/comma/end (a disagreement rejects the row rather
     # than truncating a hostile SSID into a false match). Single-parser parity with Rust.
-    MATCHES="$(awk -F, -v s="$SSID" '
+    # LC_ALL=C is load-bearing, not cosmetic: ID-length is a BYTE count (802.11), and the
+    # Rust parser uses bytes[..idlen]. gawk under a UTF-8 locale makes length()/substr()
+    # count CHARACTERS, so a multibyte ESSID (e.g. "AÉ") desyncs idlen from the byte offset
+    # and could swallow the comma separator into the name -> wrong-target selection. C locale
+    # forces byte semantics so this matcher is identical to the Rust parser on any awk/gawk.
+    MATCHES="$(LC_ALL=C awk -F, -v s="$SSID" '
       BEGIN { ap = 1 }
       /^$/ || /Station MAC/ { ap = 0 }
       ap && length($1) == 17 && $1 ~ /^[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:/ {
