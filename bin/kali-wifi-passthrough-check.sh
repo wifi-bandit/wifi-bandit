@@ -347,12 +347,18 @@ if [ "$SEEN" -gt 0 ]; then
     # shell path could accept a row the Rust parser refuses -> the two disagree on the target.
     MATCHES="$(SSID="$SSID" LC_ALL=C awk -F, '
       BEGIN { ap = 1; s = ENVIRON["SSID"] }
+      # MUST stay byte-for-byte in sync with Rust is_untrusted_ch() in
+      # rust/wifi-audit/src/main.rs (ranges: <0x20, 0x7f-0x9f, 0x200b-0x200f,
+      # 0x202a-0x202e, 0x2028, 0x2029, 0x2066-0x2069, 0xfeff, 0xfff9-0xfffb).
+      # UTF-8 encodings below. If a range is added to one, add it to both.
       function untrusted(e) {
         if (e ~ /[\000-\037\177]/) return 1                    # C0 + DEL
-        if (e ~ /\302[\200-\237]/) return 1                    # C1 (U+0080-009F) UTF-8
-        if (e ~ /\342\200[\213-\217]/) return 1                # zero-width + LRM/RLM  U+200B-200F
-        if (e ~ /\342\200[\250-\256]/) return 1                # line/para sep + bidi embedding U+2028-202E
-        if (e ~ /\357\273\277/) return 1                       # BOM U+FEFF
+        if (e ~ /\302[\200-\237]/) return 1                    # C1 U+0080-009F
+        if (e ~ /\342\200[\213-\217]/) return 1                # U+200B-200F zero-width/LRM/RLM
+        if (e ~ /\342\200[\250-\256]/) return 1                # U+2028-202E sep + bidi embedding
+        if (e ~ /\342\201[\246-\251]/) return 1                # U+2066-2069 bidi ISOLATES
+        if (e ~ /\357\273\277/) return 1                       # U+FEFF BOM
+        if (e ~ /\357\277[\271-\273]/) return 1                # U+FFF9-FFFB interlinear annotation
         return 0
       }
       /^$/ || /Station MAC/ { ap = 0 }
