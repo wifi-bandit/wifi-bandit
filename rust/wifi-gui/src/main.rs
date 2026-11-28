@@ -164,70 +164,42 @@ fn scope_22000(text: &str, bssid: &str) -> Vec<String> {
         .collect()
 }
 
-/// Private temp file under a 0700 per-run dir, created O_EXCL with mode 0600 (never follows a
-/// symlink, never a predictable shared /tmp name), and removed by the caller's guard.
-fn private_temp(name: &str) -> Result<(std::path::PathBuf, std::path::PathBuf), String> {
-    use std::fs::OpenOptions;
-    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
-    let rnd = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0);
-    let dir = std::env::temp_dir().join(format!("wifi-gui-{}-{:x}", std::process::id(), rnd));
-    std::fs::DirBuilder::new().mode(0o700).create(&dir).map_err(|e| e.to_string())?;
-    let path = dir.join(name);
-    let f = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path)
-        .map_err(|e| format!("open temp: {e}"))?;
-    let _ = f; // closed here; caller writes by path (create_new already reserved it)
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).ok();
-    Ok((dir, path))
-}
-
-/// Crack on a remote GPU box. SECURITY: the guest's captures dir may hold material for OTHER
-/// BSSIDs, so we (1) re-scope the fetched hashes to the SELECTED bssid client-side and abort if
-/// that is empty - never crack a network the operator didn't pick; (2) use a private local temp
-/// and a remote mktemp path (not a fixed shared /tmp name), (3) clean both up.
+/// Crack on a remote GPU box, in ONE self-cleaning ssh session.
+///
+/// Security design (this closed two review findings at once):
+/// * Wrong-target: the guest's captures dir can hold hashes for OTHER BSSIDs, so we fetch the
+///   newest capture and RE-SCOPE it client-side to the SELECTED bssid (same field-3 rule as
+///   wifi-audit, unit-tested) and abort if none match. Nothing that isn't the chosen network
+///   ever leaves the machine.
+/// * Injection: the remote temp path is `$p`, created BY THE REMOTE SHELL via mktemp - it is
+///   never interpolated from anything we build, so there is no path string to escape or inject.
+///   mktemp is random and 0600 (not a fixed /tmp name).
+/// * Leak: upload + run + delete happen in a single session under `trap 'rm -f -- "$p"' EXIT`,
+///   so the hash file is removed on success, non-zero exit, or signal - no separate cleanup
+///   call that could be skipped on an error path. There is no local temp either (the hashes ride
+///   stdin), so there is nothing left behind on the Mac.
 fn crack_remote(tx: &Sender<Msg>, guest: &str, out: &str, rhost: &str, rhc: &str, rwl: &str, bssid: &str) -> Result<(), String> {
     if !valid_mac(bssid) { return Err("no valid target selected".into()); }
     // newest raw capture on the guest (glob, not a fixed hash.scope name that could be stale)
     let fetch = format!("f=$(sudo ls -t {out}/hash.*.22000 2>/dev/null | head -1); [ -n \"$f\" ] && sudo cat \"$f\"", out = sh_quote(out));
-    let args = ["-o", "BatchMode=yes", guest, fetch.as_str()];
+    let args = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=8", guest, fetch.as_str()];
     tx.send(Msg::Line(format!("$ ssh {guest} '<newest hash.*.22000>'"))).ok();
     let got = Command::new("ssh").args(&args).output().map_err(|e| e.to_string())?;
     let raw = String::from_utf8_lossy(&got.stdout).into_owned();
-    // RE-SCOPE to the selected target before it ever leaves the machine.
     let scoped = scope_22000(&raw, bssid);
     if scoped.is_empty() {
         return Err(format!("no hashes for the selected BSSID {bssid} in the newest capture - run a capture for THIS target first"));
     }
-    tx.send(Msg::Line(format!("{} hash(es) scoped to {}", scoped.len(), bssid))).ok();
-
-    let (dir, lpath) = private_temp("scope.22000")?;
+    tx.send(Msg::Line(format!("{} hash(es) scoped to {bssid}", scoped.len()))).ok();
     let body = format!("{}\n", scoped.join("\n"));
-    if let Err(e) = std::fs::write(&lpath, body.as_bytes()) { let _ = std::fs::remove_dir_all(&dir); return Err(e.to_string()); }
 
-    // private per-job path on the GPU host (mktemp = random + 0600), not a shared fixed name
-    let mk = ["-o", "BatchMode=yes", rhost, "mktemp /tmp/wifi-gui-XXXXXX"];
-    let mkr = Command::new("ssh").args(&mk).output();
-    let remote_path = match mkr {
-        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).trim().to_string(),
-        Ok(o) => { let _ = std::fs::remove_dir_all(&dir); return Err(format!("remote mktemp failed: {}", String::from_utf8_lossy(&o.stderr).trim())); }
-        Err(e) => { let _ = std::fs::remove_dir_all(&dir); return Err(e.to_string()); }
-    };
-    if remote_path.is_empty() { let _ = std::fs::remove_dir_all(&dir); return Err("remote mktemp returned empty path".into()); }
-
-    let dst = format!("{rhost}:{remote_path}");
-    let scp = ["-o", "BatchMode=yes", lpath.to_str().unwrap_or(""), dst.as_str()];
-    tx.send(Msg::Line(format!("$ scp <local> {dst}"))).ok();
-    let run = (|| -> Result<(), String> {
-        let s = Command::new("scp").args(&scp).output().map_err(|e| e.to_string())?;
-        if !s.status.success() { return Err(format!("scp to {rhost} failed: {}", String::from_utf8_lossy(&s.stderr).trim())); }
-        // run hashcat then remove the remote file, in one session, whatever happens
-        let rc = format!("trap 'rm -f {}' EXIT; {} -m 22000 -a 0 {} {}",
-            sh_quote(&remote_path), sh_quote(rhc), sh_quote(&remote_path), sh_quote(rwl));
-        let args = ["-o", "BatchMode=yes", rhost, rc.as_str()];
-        stream_run(tx, "ssh", &args, None)
-    })();
-    let _ = std::fs::remove_dir_all(&dir); // clean local temp on every path
-    run
+    // one remote session; $p is remote-generated; trap guarantees cleanup
+    let rc = format!(
+        "p=$(mktemp /tmp/wifi-gui-XXXXXX) || exit 1; trap 'rm -f -- \"$p\"' EXIT; cat > \"$p\"; {} -m 22000 -a 0 \"$p\" {}",
+        sh_quote(rhc), sh_quote(rwl)
+    );
+    let args = ["-o", "BatchMode=yes", rhost, rc.as_str()];
+    stream_run(tx, "ssh", &args, Some(&body)) // hashes go to ssh stdin -> cat > "$p"
 }
 
 // ---------------------------------------------------------------- app
