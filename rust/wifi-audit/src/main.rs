@@ -503,23 +503,27 @@ pub fn json_escape(s: &str) -> String {
 /// json_escape - otherwise a bidi/zero-width/BOM byte would cross the JSON record boundary
 /// raw, which the display and ESSID paths refuse to allow. Sanitize kills the untrusted set;
 /// json_escape then handles the structural quote/backslash a hostile AKM could still contain.
-pub fn ap_to_json(a: &Ap, clients: usize) -> String {
+pub fn ap_to_json(a: &Ap, cl: &[String]) -> String {
     let sig = match a.signal { Some(v) => v.to_string(), None => "null".to_string() };
+    // client MACs are normalize_mac output (validated hex, safe literal); count is derived so
+    // they cannot disagree. The GUI needs the MACs to issue a UNICAST deauth (broadcast is
+    // refused by the tool and would drop the operator's own uplink).
+    let macs: Vec<String> = cl.iter().map(|m| format!("\"{}\"", m)).collect();
     format!(
-        "{{\"bssid\":\"{}\",\"channel\":{},\"privacy\":\"{}\",\"cipher\":\"{}\",\"akm\":\"{}\",\"raw_akm\":\"{}\",\"signal\":{},\"essid\":\"{}\",\"clients\":{}}}",
+        "{{\"bssid\":\"{}\",\"channel\":{},\"privacy\":\"{}\",\"cipher\":\"{}\",\"akm\":\"{}\",\"raw_akm\":\"{}\",\"signal\":{},\"essid\":\"{}\",\"clients\":{},\"clients_macs\":[{}]}}",
         a.bssid, a.channel,
         json_escape(&a.privacy), json_escape(&a.cipher),
         json_escape(&a.akm), json_escape(&sanitize(&a.raw_akm)),
-        sig, json_escape(&a.essid), clients
+        sig, json_escape(&a.essid), cl.len(), macs.join(",")
     )
 }
 
-/// Full survey as `{"aps":[...]}`. Client count = stations whose BSSID column equals this AP,
+/// Full survey as `{"aps":[...]}`. Client list = stations whose BSSID column equals this AP,
 /// using the same association join the interactive view relies on.
 pub fn aps_to_json(aps: &[Ap], stas: &[(String, String)]) -> String {
     let items: Vec<String> = aps.iter().map(|a| {
-        let c = stas.iter().filter(|(_, b)| *b == a.bssid).count();
-        ap_to_json(a, c)
+        let cl: Vec<String> = stas.iter().filter(|(_, b)| *b == a.bssid).map(|(m, _)| m.clone()).collect();
+        ap_to_json(a, &cl)
     }).collect();
     format!("{{\"aps\":[{}]}}", items.join(","))
 }
@@ -1577,12 +1581,12 @@ mod tests {
         assert!(j.contains("\"clients\":2")); // both stations associate to this BSSID
         // unknown signal -> JSON null, not the string "None"
         let no_sig = Ap { signal: None, ..a.clone() };
-        assert!(ap_to_json(&no_sig, 0).contains("\"signal\":null"));
+        assert!(ap_to_json(&no_sig, &[]).contains("\"signal\":null"));
         // raw_akm is the only beacon field not control-validated at parse time; the JSON
         // output must neutralise untrusted bytes (bidi/zero-width/BOM) the same way the
         // display + ESSID paths do, and still escape a hostile quote/backslash.
         let hostile = Ap { raw_akm: "PSK\u{202e}\"x".into(), ..a };
-        let hj = ap_to_json(&hostile, 0);
+        let hj = ap_to_json(&hostile, &[]);
         assert!(!hj.contains('\u{202e}'), "bidi override must not cross the JSON boundary raw");
         assert!(hj.contains("\\\""), "a quote in raw_akm must still be JSON-escaped");
         assert!(hj.contains("\"raw_akm\":\"PSK."), "untrusted char neutralised by sanitize");

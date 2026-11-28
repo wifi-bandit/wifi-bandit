@@ -61,6 +61,7 @@ struct Ap {
     channel: i64,
     signal: Option<i64>,
     clients: i64,
+    clients_macs: Vec<String>,
 }
 
 /// Parse one line of `wifi-audit --json` output into APs. We do it by hand against
@@ -73,6 +74,9 @@ fn parse_aps(json: &str) -> Result<Vec<Ap>, String> {
     for a in arr {
         let g = |k: &str| a.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
         let sig = a.get("signal").and_then(|x| x.as_i64());
+        let cmacs = a.get("clients_macs").and_then(|x| x.as_array())
+            .map(|arr| arr.iter().filter_map(|m| m.as_str().map(|s| s.to_string())).collect())
+            .unwrap_or_default();
         out.push(Ap {
             bssid: g("bssid"),
             essid: g("essid"),
@@ -81,6 +85,7 @@ fn parse_aps(json: &str) -> Result<Vec<Ap>, String> {
             channel: a.get("channel").and_then(|x| x.as_i64()).unwrap_or(0),
             signal: sig,
             clients: a.get("clients").and_then(|x| x.as_i64()).unwrap_or(0),
+            clients_macs: cmacs,
         });
     }
     Ok(out)
@@ -218,6 +223,7 @@ struct App {
     // target selection
     aps: Vec<Ap>,
     selected: Option<usize>,
+    deauth_client: String, // MAC to unicast-deauth (picked from the target's client list)
 
     // job control
     busy: bool,
@@ -241,6 +247,7 @@ impl Default for App {
             seconds: 35,
             aps: Vec::new(),
             selected: None,
+            deauth_client: String::new(),
             busy: false,
             last_action: None,
             rx: Some(rx),
@@ -300,6 +307,14 @@ impl App {
             self.push("remote GPU host is empty - fill Remote host (user@ip)");
             return;
         }
+        // Deauth MUST be unicast to a chosen client: a blank input makes the tool take the
+        // broadcast path, which (a) drops the operator's own uplink and (b) over non-interactive
+        // SSH hits the "Type YES" prompt and aborts on EOF - exactly the silent no-op from before.
+        if action == Action::DeauthCapture && !valid_mac(&self.deauth_client) {
+            self.push("pick a client MAC to deauth (unicast) - broadcast is refused");
+            return;
+        }
+        let client = self.deauth_client.clone();
 
         let tx = self.tx.clone().unwrap();
         let guest = self.guest.clone();
@@ -333,10 +348,10 @@ impl App {
                     tx.send(Msg::Done(stream_run(&tx, "ssh", &args, None))).ok();
                 }
                 Action::DeauthCapture => {
-                    // action 2 prompts for a client MAC; blank line = the CLI's own guard.
+                    // feed the chosen client MAC -> action_deauth takes the UNICAST branch.
                     let remote = format!("sudo {bin} --bssid {bssid} --auto 2 --out {out}", out = sh_quote(&out));
                     let args = ["-o", "BatchMode=yes", guest_s, remote.as_str()];
-                    tx.send(Msg::Done(stream_run(&tx, "ssh", &args, Some("")))).ok();
+                    tx.send(Msg::Done(stream_run(&tx, "ssh", &args, Some(&client)))).ok();
                 }
                 Action::CrackLocal => {
                     let remote = format!("sudo {bin} --bssid {bssid} --auto 3 --wordlist {wl} --out {out}", wl = sh_quote(&wl), out = sh_quote(&out));
@@ -397,6 +412,25 @@ impl eframe::App for App {
                     ui.label(egui::RichText::new("Scan to load nearby networks.").weak());
                 }
 
+                // ---- pick WHICH client to unicast-deauth (broadcast is refused by design) ----
+                if let Some(i) = pick {
+                    let macs = self.aps.get(i).map(|a| a.clients_macs.clone()).unwrap_or_default();
+                    if macs.is_empty() {
+                        ui.label(egui::RichText::new(
+                            "no clients seen for this AP yet - use PMKID (needs no client), or rescan after traffic")
+                            .weak());
+                    } else {
+                        ui.label("deauth client:");
+                        let mut newcl = self.deauth_client.clone();
+                        ui.horizontal_wrapped(|ui| {
+                            for m in &macs {
+                                if ui.selectable_label(newcl == *m, m).clicked() { newcl = m.clone(); }
+                            }
+                        });
+                        self.deauth_client = newcl;
+                    }
+                }
+
                 ui.add_space(10.0);
 
                 // ---- attack actions for the selected target ----
@@ -434,6 +468,7 @@ impl eframe::App for App {
                 });
             });
         });
+        if self.selected != pick { self.deauth_client.clear(); } // a client belongs to one AP
         self.selected = pick;
     }
 }
