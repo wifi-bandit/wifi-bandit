@@ -633,6 +633,11 @@ fn restore_network(was_running: bool) {
 /// what matters is the ownership and write bits of the resolved chain.
 fn check_private_ancestry(p: &Path) -> Result<(), String> {
     let me = uid();
+    // NOTE: intentionally STRICTER than check_outdir, which accepts SUDO_UID. This one gates
+    // where ROOT creates a work dir; an ancestor owned by the operator (even mode 0755) lets
+    // that operator rename the directory out from under a root write - the pre-plant race. So
+    // we trust only root or the effective uid here, and make_work prefers /run for exactly
+    // this reason. Do NOT add SUDO_UID here to "match" check_outdir - they guard different things.
     // Canonicalize FIRST, then walk. Walking the lexical parents of "/run" goes
     // /run -> / and never inspects /var, which is the real parent of the resolved
     // /var/run - so a writable /var would pass this check while breaking its premise.
@@ -1449,6 +1454,38 @@ mod tests {
         format!("{mac}, 2026-11-27 14:08:43, 2026-11-27 14:09:04,  1, 195, WPA2, CCMP, PSK, -36,        8,       11, 0.  0.  0.  0, {idlen}, {essid},")
     }
 
+    /// A base dir whose WHOLE ancestry is owned by the effective uid, so these filesystem
+    /// tests give the same verdict whether run as the user or under `sudo`. check_private_ancestry
+    /// deliberately trusts only root/euid ancestors (NOT SUDO_UID) - so a scratch dir under
+    /// /home/kali fails when the test runs as root. /run is root-owned with a clean chain when
+    /// we can write it; otherwise fall back to $HOME, which the unprivileged caller owns.
+    fn test_base() -> PathBuf {
+        // Must be WRITABLE by the current uid, not merely existing: a root-created /run base
+        // from a prior `sudo cargo test` still satisfies create_dir_all() for kali (path exists)
+        // but then kali cannot mkdir under it. So probe with a real subdir; fall back to $HOME.
+        let home = PathBuf::from(env::var("HOME").unwrap_or_else(|_| ".".into()));
+        for cand in [PathBuf::from("/run/.wifi-audit-test"), home.clone()] {
+            let probe = cand.join(format!(".probe-{}", std::process::id()));
+            if fs::create_dir_all(&cand).is_ok() && fs::create_dir(&probe).is_ok() {
+                let _ = fs::remove_dir(&probe);
+                return cand;
+            }
+        }
+        home
+    }
+
+    /// Create a dir and FORCE 0777. mkdir's mode is AND-NOT-umask, so DirBuilder::mode(0o777)
+    /// becomes 0775 under a user umask and 0755 under sudo's - the test would then assert on a
+    /// dir that was never actually world-writable and "refused" only by luck. chmod is not
+    /// umask-masked, and the assert proves the mode really took. (The verify-hardening lesson:
+    /// a guard test that passes because the precondition never held guards nothing.)
+    fn mkdir_writable_by_all(p: &Path) {
+        let _ = fs::create_dir_all(p);
+        fs::set_permissions(p, std::fs::Permissions::from_mode(0o777))
+            .unwrap_or_else(|e| panic!("chmod 0777 on {}: {e}", p.display()));
+        assert_eq!(fs::metadata(p).unwrap().mode() & 0o777, 0o777, "test dir must really be 0777");
+    }
+
     #[test]
     fn pmf_bits_are_not_inverted() {
         // 0x008c as tshark decodes it on the live target: PTKSA counters 3, MFPC set,
@@ -1553,7 +1590,7 @@ mod tests {
 
     #[test]
     fn work_dir_lives_where_no_other_principal_can_rename_it() {
-        let home = PathBuf::from(env::var("HOME").unwrap_or_else(|_| ".".into()));
+        let home = test_base();
         let out = home.join(format!("wifi-audit-out-{}", std::process::id()));
         let _ = fs::remove_dir_all(&out);
         let _ = DirBuilder::new().mode(0o700).create(&out);
@@ -1567,7 +1604,7 @@ mod tests {
         // the reason /run is preferred: a parent another user can write makes every
         // re-verification decorative, because they can rename the entry at will
         let world = out.join("world");
-        let _ = DirBuilder::new().mode(0o777).create(&world);
+        mkdir_writable_by_all(&world);
         assert!(check_private_ancestry(&world).is_err(), "0777 parent must be refused");
         let _ = fs::set_permissions(&world, std::fs::Permissions::from_mode(0o755));
         assert!(check_private_ancestry(&world).is_ok(), "same dir accepted once 0777 is cleared");
@@ -1668,12 +1705,12 @@ mod tests {
         // The real case is /run -> /var/run: the lexical parent of /run is /, so a
         // writable /var would never be seen. Simulated here with a symlink whose
         // lexical ancestry is clean but whose resolved grandparent is 0777.
-        let home = PathBuf::from(env::var("HOME").unwrap_or_else(|_| ".".into()));
+        let home = test_base();
         let base = home.join(format!("wifi-audit-res-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         let _ = DirBuilder::new().mode(0o700).create(&base);
         let outer = base.join("outer");
-        let _ = DirBuilder::new().mode(0o777).create(&outer);
+        mkdir_writable_by_all(&outer);
         let target = outer.join("target");
         let _ = DirBuilder::new().mode(0o700).create(&target);
         let privdir = base.join("priv");
@@ -1865,7 +1902,7 @@ mod tests {
         // Deliberately NOT under /tmp: /tmp is 1777, and check_outdir refuses any
         // world-writable ancestor on purpose - a sticky bit stops others renaming
         // your file, but it does not stop them creating the predictable name first.
-        let home = PathBuf::from(env::var("HOME").unwrap_or_else(|_| ".".into()));
+        let home = test_base();
         let dir = home.join(format!("wifi-audit-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let _ = DirBuilder::new().mode(0o700).create(&dir);
@@ -1876,7 +1913,7 @@ mod tests {
         assert!(check_outdir(&link).is_err(), "a symlinked --out must be refused");
         let world = home.join(format!("wifi-audit-world-{}", std::process::id()));
         let _ = fs::remove_dir_all(&world);
-        let _ = DirBuilder::new().mode(0o777).create(&world);
+        mkdir_writable_by_all(&world);
         assert!(check_outdir(&world).is_err(), "a 0777 --out must be refused");
         let _ = fs::set_permissions(&world, std::fs::Permissions::from_mode(0o700));
         assert!(check_outdir(&world).is_ok(), "accepted once the write bits are cleared");
