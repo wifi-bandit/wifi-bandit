@@ -114,22 +114,31 @@ gunzip -f /usr/share/wordlists/rockyou.txt.gz
 
 ## Tooling
 
-`rust/wifi-audit` is the live tool. Built **on the guest** (Kali arm64, rustc 1.98 from
-apt), no crates, 648 KB:
+`rust/wifi-audit` is the live tool. Built **on the guest** (Kali arm64, apt rustc), no
+crates, ~720 KB:
 
 ```bash
 cd ~/wifi-audit && cargo build --release --offline
 sudo ~/wifi-audit/target/release/wifi-audit --bssid 02:00:5E:10:00:A1 --out /home/kali/captures
 ```
 
-Recon → feasibility verdict table with reasons → menu of only the viable attacks.
-`cargo test --offline` runs 20 tests covering the parser, argv construction, hash
-scoping and output gating. `--parse-csv FILE` resolves a target from a saved survey with
-no radio and no root, which is what makes the parser testable at all.
+Recon → feasibility verdict table with reasons → menu of only the viable attacks. It also
+detects WPA3 **SAE / transition mode** (three-state AKM, tshark RSN-IE cross-check with
+single-frame + OUI + fail-open guards). `cargo test --offline` (run as the normal user,
+**not** sudo — the ancestry tests build scratch under `$HOME` and correctly refuse a
+root-vs-owner uid mismatch) covers the parser, argv construction, hash scoping, output
+gating, AKM classification, and the JSON serializer.
 
-`bin/wifi-audit-menu.sh` is **superseded and not being patched** — keeping two copies of
-the scoping logic is what produced its last bug. `bin/kali-wifi-passthrough-check.sh`
-remains the hardware/passthrough probe.
+- `--json` emits the survey as JSON and exits — the contract the Mac GUI (`rust/wifi-gui`)
+  reads, so there is exactly one parser. Works with `--parse-csv` (no radio, no root).
+- `--parse-csv FILE` resolves a target from a saved survey offline, which is what makes the
+  parser testable at all.
+
+`bin/wifi-audit-menu.sh` was **deleted**: it was a superseded second copy of the scoping
+logic (a comma-in-SSID parser differential the Rust tool already fixed) — keeping two
+parsers is what produced its last bug, so the single Rust implementation is now the only
+one. `bin/kali-wifi-passthrough-check.sh` remains the hardware/passthrough probe; its
+SSID matcher now reconstructs via ID-length to stay parser-identical.
 
 ## Findings (2026-11-27)
 

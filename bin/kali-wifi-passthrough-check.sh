@@ -327,14 +327,26 @@ if [ "$SEEN" -gt 0 ]; then
     # "LAB_WIFI_2.4" (Ralink, ch 9) sits next to the intended
     # "LAB_WIFI_ROUTER_2.4" (Broadcom, ch 1), and --ssid LAB_WIFI would have
     # attacked the wrong building.
-    # Compare the ESSID COLUMN (14), not every field: airodump pads that column with
-    # exactly one leading space plus trailing fill, so strip those and compare exactly.
-    # MAC anchored by length+prefix (interval-free, works in mawk and gawk alike).
+    # Reconstruct the ESSID via ID-length (field 13), NOT by reading column 14 directly.
+    # airodump does not quote the ESSID field, so an AP named "MyAP,evil" SPLITS across
+    # $14/$15 - comparing $14 alone silently truncates the SSID and can match a neighbour,
+    # the exact parser differential wifi-audit's Rust parser fixes. This mirrors it:
+    # re-join 14..NF, strip exactly one leading pad, take ID-length bytes, and REQUIRE the
+    # byte just past ID-length to be pad/comma/end (a disagreement rejects the row rather
+    # than truncating a hostile SSID into a false match). Single-parser parity with Rust.
     MATCHES="$(awk -F, -v s="$SSID" '
       BEGIN { ap = 1 }
       /^$/ || /Station MAC/ { ap = 0 }
       ap && length($1) == 17 && $1 ~ /^[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:/ {
-        e = $14; sub(/^ /, "", e); sub(/ +$/, "", e)
+        idlen = $13 + 0
+        if (idlen < 1 || idlen > 32) next
+        ess = $14
+        for (i = 15; i <= NF; i++) ess = ess "," $i
+        sub(/^ /, "", ess)                        # airodump pads by exactly one space
+        if (length(ess) < idlen) next             # too short to honour its own ID-length
+        after = substr(ess, idlen + 1, 1)
+        if (after != "" && after != " " && after != ",") next  # boundary must be pad/sep
+        e = substr(ess, 1, idlen)
         if (e == s) print $1
       }' "$APCSV" | sort -u)"
     N="$(printf '%s\n' "$MATCHES" | grep -c ':')"
