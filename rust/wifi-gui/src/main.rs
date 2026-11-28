@@ -151,29 +151,83 @@ fn stream_run_capture(tx: &Sender<Msg>, program: &str, args: &[&str], _stdin: Op
     if out.status.success() { Ok(()) } else { Err(format!("exit {}", out.status.code().unwrap_or(-1))) }
 }
 
-/// Crack on a remote GPU box: pull the scoped .22000 from the guest, push it to the GPU
-/// host, run hashcat there. The guest has no usable GPU so it never does the cracking.
-fn crack_remote(tx: &Sender<Msg>, guest: &str, out: &str, rhost: &str, rhc: &str, rwl: &str) -> Result<(), String> {
-    let tmp = "/tmp/wifi-gui-scope.22000";
-    let fetch = format!("sudo cat {}/hash.scope.22000", sh_quote(out));
+/// Field 3 (0-based) of a 22000 line is the AP MAC, colon-free lowercase, for both WPA*01
+/// (PMKID) and WPA*02 (EAPOL). Mirrors wifi-audit's scope_22000 exactly - kept here so the
+/// GUI can re-scope BEFORE cracking and never run a crack against a network the operator did
+/// not select. Pinned by unit test to catch drift from the CLI.
+fn scope_22000(text: &str, bssid: &str) -> Vec<String> {
+    let want: String = bssid.chars().filter(|c| *c != ':' && *c != '-').collect::<String>().to_lowercase();
+    text.lines()
+        .filter(|l| l.starts_with("WPA*"))
+        .filter(|l| l.split('*').nth(3).map(|f| f.to_lowercase() == want).unwrap_or(false))
+        .map(|l| l.to_string())
+        .collect()
+}
+
+/// Private temp file under a 0700 per-run dir, created O_EXCL with mode 0600 (never follows a
+/// symlink, never a predictable shared /tmp name), and removed by the caller's guard.
+fn private_temp(name: &str) -> Result<(std::path::PathBuf, std::path::PathBuf), String> {
+    use std::fs::OpenOptions;
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+    let rnd = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0);
+    let dir = std::env::temp_dir().join(format!("wifi-gui-{}-{:x}", std::process::id(), rnd));
+    std::fs::DirBuilder::new().mode(0o700).create(&dir).map_err(|e| e.to_string())?;
+    let path = dir.join(name);
+    let f = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path)
+        .map_err(|e| format!("open temp: {e}"))?;
+    let _ = f; // closed here; caller writes by path (create_new already reserved it)
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).ok();
+    Ok((dir, path))
+}
+
+/// Crack on a remote GPU box. SECURITY: the guest's captures dir may hold material for OTHER
+/// BSSIDs, so we (1) re-scope the fetched hashes to the SELECTED bssid client-side and abort if
+/// that is empty - never crack a network the operator didn't pick; (2) use a private local temp
+/// and a remote mktemp path (not a fixed shared /tmp name), (3) clean both up.
+fn crack_remote(tx: &Sender<Msg>, guest: &str, out: &str, rhost: &str, rhc: &str, rwl: &str, bssid: &str) -> Result<(), String> {
+    if !valid_mac(bssid) { return Err("no valid target selected".into()); }
+    // newest raw capture on the guest (glob, not a fixed hash.scope name that could be stale)
+    let fetch = format!("f=$(sudo ls -t {out}/hash.*.22000 2>/dev/null | head -1); [ -n \"$f\" ] && sudo cat \"$f\"", out = sh_quote(out));
     let args = ["-o", "BatchMode=yes", guest, fetch.as_str()];
-    tx.send(Msg::Line(format!("$ ssh {guest} '{fetch}'"))).ok();
+    tx.send(Msg::Line(format!("$ ssh {guest} '<newest hash.*.22000>'"))).ok();
     let got = Command::new("ssh").args(&args).output().map_err(|e| e.to_string())?;
-    if !got.status.success() || got.stdout.is_empty() {
-        return Err("no scoped hash on the guest - run a capture first".into());
+    let raw = String::from_utf8_lossy(&got.stdout).into_owned();
+    // RE-SCOPE to the selected target before it ever leaves the machine.
+    let scoped = scope_22000(&raw, bssid);
+    if scoped.is_empty() {
+        return Err(format!("no hashes for the selected BSSID {bssid} in the newest capture - run a capture for THIS target first"));
     }
-    std::fs::write(tmp, &got.stdout).map_err(|e| e.to_string())?;
-    tx.send(Msg::Line(format!("pulled {} bytes -> {}", got.stdout.len(), tmp))).ok();
-    let dst = format!("{rhost}:/tmp/wpa.22000");
-    let scp = ["-o", "BatchMode=yes", tmp, dst.as_str()];
-    tx.send(Msg::Line(format!("$ scp {tmp} {dst}"))).ok();
-    let s = Command::new("scp").args(&scp).output().map_err(|e| e.to_string())?;
-    if !s.status.success() {
-        return Err(format!("scp to {rhost} failed: {}", String::from_utf8_lossy(&s.stderr).trim()));
-    }
-    let rc = format!("{} -m 22000 -a 0 /tmp/wpa.22000 {}", sh_quote(rhc), sh_quote(rwl));
-    let args = ["-o", "BatchMode=yes", rhost, rc.as_str()];
-    stream_run(tx, "ssh", &args, None)
+    tx.send(Msg::Line(format!("{} hash(es) scoped to {}", scoped.len(), bssid))).ok();
+
+    let (dir, lpath) = private_temp("scope.22000")?;
+    let body = format!("{}\n", scoped.join("\n"));
+    if let Err(e) = std::fs::write(&lpath, body.as_bytes()) { let _ = std::fs::remove_dir_all(&dir); return Err(e.to_string()); }
+
+    // private per-job path on the GPU host (mktemp = random + 0600), not a shared fixed name
+    let mk = ["-o", "BatchMode=yes", rhost, "mktemp /tmp/wifi-gui-XXXXXX"];
+    let mkr = Command::new("ssh").args(&mk).output();
+    let remote_path = match mkr {
+        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).trim().to_string(),
+        Ok(o) => { let _ = std::fs::remove_dir_all(&dir); return Err(format!("remote mktemp failed: {}", String::from_utf8_lossy(&o.stderr).trim())); }
+        Err(e) => { let _ = std::fs::remove_dir_all(&dir); return Err(e.to_string()); }
+    };
+    if remote_path.is_empty() { let _ = std::fs::remove_dir_all(&dir); return Err("remote mktemp returned empty path".into()); }
+
+    let dst = format!("{rhost}:{remote_path}");
+    let scp = ["-o", "BatchMode=yes", lpath.to_str().unwrap_or(""), dst.as_str()];
+    tx.send(Msg::Line(format!("$ scp <local> {dst}"))).ok();
+    let run = (|| -> Result<(), String> {
+        let s = Command::new("scp").args(&scp).output().map_err(|e| e.to_string())?;
+        if !s.status.success() { return Err(format!("scp to {rhost} failed: {}", String::from_utf8_lossy(&s.stderr).trim())); }
+        // run hashcat then remove the remote file, in one session, whatever happens
+        let rc = format!("trap 'rm -f {}' EXIT; {} -m 22000 -a 0 {} {}",
+            sh_quote(&remote_path), sh_quote(rhc), sh_quote(&remote_path), sh_quote(rwl));
+        let args = ["-o", "BatchMode=yes", rhost, rc.as_str()];
+        stream_run(tx, "ssh", &args, None)
+    })();
+    let _ = std::fs::remove_dir_all(&dir); // clean local temp on every path
+    run
 }
 
 // ---------------------------------------------------------------- app
@@ -235,7 +289,7 @@ impl App {
     fn drain(&mut self, ctx: &egui::Context) {
         let mut got = false;
         // take() so we don't hold &self.rx (immutable) across the loop's self mutations.
-        let mut rx = self.rx.take();
+        let rx = self.rx.take();
         if let Some(r) = rx.as_ref() {
             while let Ok(m) = r.try_recv() {
                 got = true;
@@ -318,7 +372,7 @@ impl App {
                     tx.send(Msg::Done(stream_run(&tx, "ssh", &args, None))).ok();
                 }
                 Action::CrackRemote => {
-                    tx.send(Msg::Done(crack_remote(&tx, &guest, &out, &rhost, &rhc, &rwl))).ok();
+                    tx.send(Msg::Done(crack_remote(&tx, &guest, &out, &rhost, &rhc, &rwl, &bssid))).ok();
                 }
             }
         });
@@ -338,69 +392,77 @@ fn describe(a: Action) -> &'static str {
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain(ctx);
+        let mut pick = self.selected;
+        let busy = self.busy;
 
-        let mut pick = self.selected; // set inside the list, assigned after (borrowck)
-        egui::SidePanel::left("controls").resizable(true).default_width(360.0).show(ctx, |ui| {
-            ui.heading("wifi-gui");
-            ui.group(|ui| {
-                ui.horizontal(|ui| { ui.label("guest"); ui.text_edit_singleline(&mut self.guest); });
-                ui.horizontal(|ui| { ui.label("audit"); ui.text_edit_singleline(&mut self.audit_bin); });
-                ui.horizontal(|ui| { ui.label("out dir"); ui.text_edit_singleline(&mut self.out_dir); });
-                ui.horizontal(|ui| { ui.label("seconds"); ui.add(egui::DragValue::new(&mut self.seconds).range(10..=180)); });
-            });
-            ui.group(|ui| {
-                ui.label("remote GPU (for the crack step)");
-                ui.horizontal(|ui| { ui.label("host"); ui.text_edit_singleline(&mut self.remote_host); });
-                ui.horizontal(|ui| { ui.label("hashcat"); ui.text_edit_singleline(&mut self.remote_hashcat_bin); });
-                ui.horizontal(|ui| { ui.label("wordlist"); ui.text_edit_singleline(&mut self.remote_wordlist); });
-            });
+        egui::CentralPanel::default().show(ctx, |ui| {
+            ui.with_layout(egui::Layout::top_down(egui::Align::Center), |ui| {
+                ui.add_space(10.0);
+                ui.heading("WiFi audit");
 
-            ui.separator();
-            ui.horizontal(|ui| {
-                if ui.button("Scan networks").clicked() { self.start(Action::Scan); }
-                if self.busy { ui.spinner(); ui.label("running…"); }
-            });
+                // ---- one connection line + the primary action ----
+                ui.horizontal(|ui| {
+                    ui.label("kali guest");
+                    ui.add(egui::TextEdit::singleline(&mut self.guest).desired_width(200.0));
+                    if ui.add_sized([120.0, 30.0], egui::Button::new("Scan")).clicked() { self.start(Action::Scan); }
+                    if busy { ui.spinner(); }
+                });
 
-            let busy = self.busy;
-            ui.add_enabled_ui(!busy, |ui| {
-                ui.group(|ui| {
-                    ui.label(format!("targets ({}):", self.aps.len()));
-                    ui.set_max_height(240.0);
-                    egui::ScrollArea::vertical().show(ui, |ui| {
+                ui.add_space(8.0);
+
+                // ---- target list (only when there is something to show) ----
+                if !self.aps.is_empty() {
+                    egui::ScrollArea::vertical().max_height(220.0).auto_shrink([false; 2]).show(ui, |ui| {
                         for (i, a) in self.aps.iter().enumerate() {
                             let sig = a.signal.map(|s| s.to_string()).unwrap_or_else(|| "?".into());
-                            let label = format!("{:<18} ch{:<2} {:>4}dBm {:<6} {:<8} {}",
-                                a.bssid, a.channel, sig, a.privacy, a.raw_akm, a.essid);
-                            if ui.selectable_label(pick == Some(i), label).clicked() {
-                                pick = Some(i);
-                            }
+                            let wpa3 = if a.raw_akm.contains("SAE") { "  ⚠ WPA3" } else { "" };
+                            let label = format!("{:<20}  ch{:<2} {:>4} dBm  {}  {} stn{}",
+                                a.essid, a.channel, sig, a.privacy, a.clients, wpa3);
+                            if ui.selectable_label(pick == Some(i), label).clicked() { pick = Some(i); }
                         }
                     });
+                } else {
+                    ui.label(egui::RichText::new("Scan to load nearby networks.").weak());
+                }
+
+                ui.add_space(10.0);
+
+                // ---- attack actions for the selected target ----
+                ui.add_enabled_ui(!busy, |ui| {
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        if ui.add_sized([110.0, 30.0], egui::Button::new("PMKID")).clicked() { self.start(Action::Pmkid); }
+                        if ui.add_sized([150.0, 30.0], egui::Button::new("Deauth + capture")).clicked() { self.start(Action::DeauthCapture); }
+                        if ui.add_sized([110.0, 30.0], egui::Button::new("Crack")).clicked() { self.start(Action::CrackLocal); }
+                    });
                 });
-                ui.horizontal_wrapped(|ui| {
-                    if ui.button("PMKID").clicked() { self.start(Action::Pmkid); }
-                    if ui.button("Deauth+capture").clicked() { self.start(Action::DeauthCapture); }
+
+                ui.add_space(10.0);
+
+                // ---- everything else is collapsed by default: clean by omission ----
+                ui.collapsing("Settings", |ui| {
+                    ui.label(format!("{} networks loaded", self.aps.len()));
+                    ui.horizontal(|ui| { ui.label("seconds"); ui.add(egui::DragValue::new(&mut self.seconds).range(10..=180)); });
+                    ui.horizontal(|ui| { ui.label("wordlist (guest)"); ui.text_edit_singleline(&mut self.wordlist); });
+                    ui.collapsing("advanced", |ui| {
+                        ui.horizontal(|ui| { ui.label("audit"); ui.text_edit_singleline(&mut self.audit_bin); });
+                        ui.horizontal(|ui| { ui.label("out dir"); ui.text_edit_singleline(&mut self.out_dir); });
+                    });
+                    ui.collapsing("remote GPU (for Crack on a faster box)", |ui| {
+                        ui.horizontal(|ui| { ui.label("host"); ui.text_edit_singleline(&mut self.remote_host); });
+                        ui.horizontal(|ui| { ui.label("hashcat"); ui.text_edit_singleline(&mut self.remote_hashcat_bin); });
+                        ui.horizontal(|ui| { ui.label("wordlist"); ui.text_edit_singleline(&mut self.remote_wordlist); });
+                        if ui.add_enabled_ui(!busy, |ui| ui.button("Crack on remote GPU")).inner.clicked() { self.start(Action::CrackRemote); }
+                    });
                 });
-                ui.horizontal_wrapped(|ui| {
-                    ui.label("wordlist (guest)");
-                    ui.text_edit_singleline(&mut self.wordlist);
-                });
-                ui.horizontal_wrapped(|ui| {
-                    if ui.button("Crack · guest").clicked() { self.start(Action::CrackLocal); }
-                    if ui.button("Crack · remote GPU").clicked() { self.start(Action::CrackRemote); }
+
+                ui.collapsing(format!("Log ({})", self.log.len()), |ui| {
+                    egui::ScrollArea::vertical().stick_to_bottom(true).max_height(220.0).auto_shrink([false; 2]).show(ui, |ui| {
+                        for l in &self.log { ui.label(l); }
+                    });
                 });
             });
         });
         self.selected = pick;
-
-        egui::CentralPanel::default().show(ctx, |ui| {
-            ui.heading("log");
-            egui::ScrollArea::vertical().stick_to_bottom(true).auto_shrink([false; 2]).show(ui, |ui| {
-                for l in &self.log {
-                    ui.label(l);
-                }
-            });
-        });
     }
 }
 
@@ -429,6 +491,22 @@ mod tests {
         // a value that tries to break out of one quoted word must stay inert
         assert_eq!(sh_quote("a'b"), r#"'a'\''b'"#);
         assert_eq!(sh_quote("plain"), "'plain'");
+    }
+
+    #[test]
+    fn scope_22000_keeps_only_the_selected_target() {
+        // WPA*02*<eapol>*<BSSID colonless>*... - field 3 is the AP MAC (same rule as the CLI)
+        let b = "02:00:5E:10:00:A1";
+        let text = "WPA*02*01*aabbccddeeff*112233445566*ssid*..*\n\
+                    WPA*02*01*02005e1000a1*112233445566*ssid*..*\n\
+                    notawpa line";
+        let s = scope_22000(text, b);
+        assert_eq!(s.len(), 1, "only the selected BSSID survives");
+        assert!(s[0].contains("02005e1000a1"));
+        // a neighbour with an all-zero field must not be pulled in
+        assert!(scope_22000("WPA*02*01*000000000000*x*y*z*\n", b).is_empty());
+        // colonless input also matches (operator may paste without separators)
+        assert_eq!(scope_22000(text, "02005e1000a1").len(), 1);
     }
 
     #[test]
