@@ -1175,6 +1175,15 @@ pub fn explain_empty(r: &EmptyReason, target: &str, client: &str, country: &str)
     }
 }
 
+/// How long the SURVEY phase listens. `--seconds` is what the operator asked to listen for, and
+/// when an action follows it must not be silently doubled: the survey only has to be long enough to
+/// see the target and its stations, so it is capped and the operator's window goes to the action
+/// that actually needs it. Without this, `--seconds 480 --auto 1` listens for ~16 minutes and
+/// reports one number.
+pub fn survey_window(requested: u64, action_pending: bool) -> u64 {
+    if action_pending { requested.min(30) } else { requested }
+}
+
 // ----------------------------------------------------------------- entry point
 
 /// Decode a radiotap capture into (rows, APs, stations) using tshark.
@@ -1282,9 +1291,18 @@ pub fn run_with(t: &Tools, cfg: &Cfg, ask: fn() -> String) -> i32 {
         return 2;
     };
 
-    println!("\n\x1b[1m1. passive survey ({}s, no frames transmitted)\x1b[0m", cfg.secs);
+    let survey_secs = survey_window(cfg.secs, !cfg.auto.is_empty());
+    if survey_secs != cfg.secs {
+        println!(
+            "\n\x1b[1m1. passive survey ({}s, no frames transmitted; the remaining {}s go to the action)\x1b[0m",
+            survey_secs,
+            cfg.secs.saturating_sub(survey_secs)
+        );
+    } else {
+        println!("\n\x1b[1m1. passive survey ({}s, no frames transmitted)\x1b[0m", cfg.secs);
+    }
     let scan = work.join("scan.pcap");
-    if let Err(e) = capture(t, lock, cfg.secs, &country, &scan) {
+    if let Err(e) = capture(t, lock, survey_secs, &country, &scan) {
         println!("  survey capture failed: {e}");
         let _ = fs::remove_dir_all(&work);
         return 1;
@@ -1761,6 +1779,14 @@ mod tests {
         assert_eq!(uniq.len(), 4, "explanations collapsed into one: {msgs:?}");
         assert!(msgs[1].contains("cc:cc:cc:cc:cc:cc"), "must name the BSS to re-aim at");
         assert!(msgs[0].contains("still associated"));
+    }
+
+    #[test]
+    fn the_requested_window_is_not_silently_doubled() {
+        assert_eq!(survey_window(480, true), 30, "an action gets the operator's window, not the survey");
+        assert_eq!(survey_window(480, false), 480, "a bare survey listens for as long as asked");
+        assert_eq!(survey_window(10, true), 10, "never lengthen a short request");
+        assert_eq!(survey_window(0, true), 0);
     }
 
     #[test]
