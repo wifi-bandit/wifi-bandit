@@ -938,36 +938,57 @@ pub fn explain_join_traffic(t: &JoinTraffic, ft: &FtEvidence) -> String {
             .to_string();
     }
     if t.eapol == 0 && (t.reassoc > 0 || t.auth > 0) {
-        // Whether the joins were fast-transition is now read off the frames (FTIE tag 55, Mobility
-        // Domain tag 54) rather than inferred from the absence of EAPOL, so the two causes can be
-        // told apart when the capture holds join frames at all.
-        if ft.fast_transition() {
+        // Whether the joins were fast-transition is read off the frames (FTIE tag 55, Mobility Domain
+        // tag 54) rather than inferred from the absence of EAPOL. The verdict is graded by how much of
+        // the sample was readable, because these are unauthenticated frames on a lossy capture: one
+        // FT join is not a property of the AP, and "no FTIE" in a frame whose elements ran past the
+        // captured length is not evidence of absence either.
+        let pmkid_note = if ft.pmkids > 0 {
+            format!("{} PMKID(s) were already offered in this window", ft.pmkids)
+        } else {
+            "no PMKID was offered in this window".to_string()
+        };
+        if ft.readable == 0 {
             return format!(
-                "{} reassociation and {} auth frames were heard and {} of the {} association requests \
-                 carry a fast-transition element (FTIE/MDID), so reassociation here does not run a \
-                 4-way handshake: no passive capture of this BSS will yield a 22000. that is a \
-                 property of the AP. a PMKID (RSNXE) capture is the remaining offline option{}",
-                t.reassoc, t.auth, ft.ftie.max(ft.mdid), ft.joins(),
-                if ft.pmkids > 0 {
-                    format!(", and {} were already offered in this window", ft.pmkids)
-                } else {
-                    " (none was offered in this window)".to_string()
-                }
+                "{} reassociation and {} auth frames were counted but none had a complete element \
+                 list to read, so this window cannot say whether the joins used 802.11r. lock one \
+                 channel (--chan N) and widen --seconds: a 4-way handshake lasts about 50 ms, and a \
+                 hopping listen spends most of its time elsewhere.",
+                t.reassoc, t.auth
             );
         }
-        if ft.joins() == 0 {
+        if ft.all_fast_transition() {
             return format!(
-                "{} auth frames were heard but no readable (re)association request, so this window \
-                 cannot say whether joins used 802.11r. lock one channel and widen --seconds: a 4-way \
-                 handshake lasts about 50 ms, and a hopping listen spends most of its time elsewhere.",
-                t.auth
+                "all {} readable association requests carry a fast-transition element (FTIE/MDID), so \
+                 those clients reassociate without a 4-way exchange and a passive capture of them will \
+                 not yield a 22000. {} frames is a sample, not a proof about every client on this BSS: \
+                 confirm with a longer channel-locked listen. {}.",
+                ft.readable, ft.readable, pmkid_note
+            );
+        }
+        if ft.mixed() {
+            return format!(
+                "{} of {} readable association requests carry a fast-transition element, so this BSS \
+                 is mixed: those clients reassociate without a 4-way, but the other {} do run one and \
+                 their handshakes are capturable. aim a longer listen at the non-transition clients. {}.",
+                ft.ft_frames, ft.readable, ft.readable - ft.ft_frames, pmkid_note
+            );
+        }
+        if ft.ft_frames > 0 || ft.readable < ft.joins() {
+            // partial evidence: too few readable frames to call it, or some joins unreadable
+            return format!(
+                "{} of {} association requests were readable and {} carried a fast-transition element, \
+                 which is too thin a sample to attribute to the BSS. widen --seconds on one locked \
+                 channel before concluding either way. {}.",
+                ft.readable, ft.joins(), ft.ft_frames, pmkid_note
             );
         }
         return format!(
-            "clients joined ({} reassociation, {} auth) with no fast-transition element in any of \
-             those requests, so 802.11r is not the reason no 4-way handshake appeared - the handshake \
-             happened and this listen missed it. lock one channel (--chan N) and widen --seconds.",
-            t.reassoc, t.auth
+            "clients joined ({} reassociation, {} auth) and no fast-transition element appeared in any \
+             of the {} readable requests, so 802.11r is not the reason no 4-way handshake appeared - \
+             the handshake happened and this listen missed it. lock one channel (--chan N) and widen \
+             --seconds.",
+            t.reassoc, t.auth, ft.readable
         );
     }
     if t.eapol == 0 && t.reassoc == 0 && t.auth == 0 {
@@ -1698,6 +1719,12 @@ pub fn frame_bssid(frame: &[u8]) -> Option<String> {
 pub struct FtEvidence {
     pub assoc: usize,
     pub reassoc: usize,
+    /// Joins whose element list was walked to the end. A frame that stops mid-element is counted in
+    /// `joins()` but NOT here, because "no FTIE found" in a frame we could not finish reading is not
+    /// evidence of absence - it is the same mistake as reading an empty channel as an idle network.
+    pub readable: usize,
+    /// Join frames carrying an FTIE or a Mobility Domain element.
+    pub ft_frames: usize,
     pub ftie: usize,
     pub mdid: usize,
     pub rsnxe: usize,
@@ -1709,10 +1736,17 @@ impl FtEvidence {
         self.assoc + self.reassoc
     }
 
-    /// Only positive evidence counts: an absent FTIE in a frame we can read means no FT was used,
-    /// but a window with no readable join frames at all proves nothing either way.
-    pub fn fast_transition(&self) -> bool {
-        self.joins() > 0 && (self.ftie > 0 || self.mdid > 0)
+    /// Every readable join used fast transition, on a sample worth the claim. A single frame cannot
+    /// establish a property of the AP: management frames are unauthenticated and spoofable, one
+    /// client's FT join says nothing about the others, and the capture itself is lossy.
+    pub fn all_fast_transition(&self) -> bool {
+        self.readable >= 2 && self.ft_frames == self.readable
+    }
+
+    /// Some but not all readable joins carried FT elements. That is its own answer, and it is the
+    /// opposite of the definitive one: the non-FT clients do run a 4-way, so capture is still possible.
+    pub fn mixed(&self) -> bool {
+        self.readable >= 2 && self.ft_frames > 0 && self.ft_frames < self.readable
     }
 }
 
@@ -1725,6 +1759,40 @@ pub fn frame_ies(frame: &[u8], reassoc: bool) -> Option<&[u8]> {
         return None;
     }
     Some(&frame[off..])
+}
+
+/// The element IDs of a body, in order, or None if the walk hits a truncated element.
+///
+/// Returning the whole walk result rather than a lookup is the point: the caller has to distinguish
+/// "this join carries no FTIE" from "the elements ran past the captured length and I stopped". Those
+/// look identical to a counter and mean opposite things, which is the exact error the frame counts
+/// made earlier today.
+pub fn parse_ie_tags(ies: &[u8]) -> Option<Vec<u8>> {
+    let mut tags = Vec::new();
+    let mut i = 0usize;
+    while i + 2 <= ies.len() {
+        let l = ies[i + 1] as usize;
+        let end = i + 2 + l;
+        if end > ies.len() {
+            return None;
+        }
+        tags.push(ies[i]);
+        i = end;
+    }
+    // Leftover bytes that cannot hold an element header mean the frame ended mid-element: not readable.
+    if i != ies.len() {
+        return None;
+    }
+    Some(tags)
+}
+
+/// Radiotap flag 0x10: the frame CRC is included at the end. Those four octets must go before an IE
+/// walk, or they arrive as an element with a random tag and a length that runs past the capture.
+pub fn radiotap_fcs_at_end(pkt: &[u8]) -> bool {
+    match radiotap_flags_off(pkt) {
+        Some(o) if o < pkt.len() => pkt[o] & 0x10 != 0,
+        _ => false,
+    }
 }
 
 /// First element with this ID, or None. A truncated element ends the walk rather than running past
@@ -1764,15 +1832,16 @@ pub fn ft_evidence(pcap: &Path, bssid: Option<&str>) -> FtEvidence {
     let Ok(bytes) = fs::read(pcap) else { return out };
     let Some((linktype, frames)) = read_pcap_any(&bytes) else { return out };
     for pkt in &frames {
-        if linktype == 127 {
-            if frame_is_corrupt(pkt) {
-                continue;
-            }
-        }
-        let Some(body) = (if linktype == 127 { strip_radiotap(pkt) } else { Some(pkt.as_slice()) })
-        else {
+        if linktype == 127 && frame_is_corrupt(pkt) {
             continue;
+        }
+        let mut body: &[u8] = match if linktype == 127 { strip_radiotap(pkt) } else { Some(pkt.as_slice()) } {
+            Some(b) => b,
+            None => continue,
         };
+        if linktype == 127 && radiotap_fcs_at_end(pkt) && body.len() >= 4 {
+            body = &body[..body.len() - 4];
+        }
         if body.len() < 24 {
             continue;
         }
@@ -1795,11 +1864,18 @@ pub fn ft_evidence(pcap: &Path, bssid: Option<&str>) -> FtEvidence {
         } else {
             out.assoc += 1;
         }
+        // From here the frame is only counted as readable if its elements can be walked in full.
         let Some(ies) = frame_ies(body, reassoc) else { continue };
-        if find_ie(ies, 55).is_some() {
+        let Some(tags) = parse_ie_tags(ies) else { continue };
+        out.readable += 1;
+        let ft = tags.contains(&55) || tags.contains(&54);
+        if ft {
+            out.ft_frames += 1;
+        }
+        if tags.contains(&55) {
             out.ftie += 1;
         }
-        if find_ie(ies, 54).is_some() {
+        if tags.contains(&54) {
             out.mdid += 1;
         }
         if let Some(x) = find_ie(ies, 191) {
@@ -2688,22 +2764,40 @@ mod tests {
         let ft = parse_join_counts("0x0002\t\n0x0002\t\n0x000b\t\n");
         assert_eq!(ft, JoinTraffic { eapol: 0, auth: 1, reassoc: 2 });
 
-        let seen = FtEvidence { assoc: 1, reassoc: 2, ..Default::default() };
+        let seen = FtEvidence { assoc: 1, reassoc: 2, readable: 3, ..Default::default() };
         let missed = explain_join_traffic(&ft, &seen);
         assert!(missed.contains("802.11r is not the reason"), "{missed}");
         assert!(missed.contains("lock one channel"), "{missed}");
 
-        let fast = FtEvidence { assoc: 1, reassoc: 2, ftie: 3, mdid: 3, rsnxe: 1, pmkids: 2 };
+        let fast = FtEvidence {
+            assoc: 1, reassoc: 2, readable: 3, ft_frames: 3,
+            ftie: 3, mdid: 3, rsnxe: 1, pmkids: 2,
+        };
         let yes = explain_join_traffic(&ft, &fast);
         assert!(yes.contains("fast-transition element"), "{yes}");
-        assert!(yes.contains("will yield a 22000"), "must state the consequence: {yes}");
-        assert!(yes.contains("2 were already offered"), "must use the PMKID evidence: {yes}");
+        assert!(yes.contains("will not yield a 22000"), "must state the consequence: {yes}");
+        assert!(yes.contains("2 PMKID(s) were already offered"), "must use the evidence: {yes}");
 
-        let fast_no_pmkid = FtEvidence { assoc: 1, reassoc: 2, ftie: 3, ..Default::default() };
+        // The definitive sentence is reserved for a full sample; a partial one is the mixed message.
+        let half = FtEvidence { assoc: 1, reassoc: 2, readable: 3, ft_frames: 1, ftie: 1, ..Default::default() };
+        let some = explain_join_traffic(&ft, &half);
+        assert!(some.contains("this BSS is mixed"), "{some}");
+        assert!(some.contains("are capturable"), "the actionable half must stay open: {some}");
+        assert!(!some.contains("will not yield a 22000"), "must not over-claim: {some}");
+
+        let fast_no_pmkid = FtEvidence {
+            assoc: 1, reassoc: 2, readable: 3, ft_frames: 3, ftie: 3, ..Default::default()
+        };
         assert!(
-            explain_join_traffic(&ft, &fast_no_pmkid).contains("none was offered"),
+            explain_join_traffic(&ft, &fast_no_pmkid).contains("no PMKID was offered"),
             "the PMKID option must be qualified by what was seen"
         );
+
+        // Joins seen but too few readable to attribute: neither verdict is available yet.
+        let thin = FtEvidence { assoc: 0, reassoc: 1, readable: 1, ft_frames: 1, ftie: 1, ..Default::default() };
+        let thin_msg = explain_join_traffic(&ft, &thin);
+        assert!(thin_msg.contains("too thin a sample"), "{thin_msg}");
+        assert!(!thin_msg.contains("will not yield a 22000"), "{thin_msg}");
 
         // join counts with no readable request: honest about not knowing
         let blind = explain_join_traffic(&ft, &FtEvidence::default());
@@ -3129,16 +3223,53 @@ exit 0
         let e = ft_evidence(&p, Some("02:00:5e:10:00:a3"));
         assert_eq!(
             e,
-            FtEvidence { assoc: 1, reassoc: 1, ftie: 1, mdid: 1, rsnxe: 1, pmkids: 2 }
+            FtEvidence {
+                assoc: 1,
+                reassoc: 1,
+                readable: 2,
+                ft_frames: 1,
+                ftie: 1,
+                mdid: 1,
+                rsnxe: 1,
+                pmkids: 2,
+            }
         );
-        assert!(e.fast_transition(), "an FTIE in a reassociation request is the proof");
+        // ONE FT join out of two readable ones is the mixed case, and it is deliberately not the
+        // definitive verdict: management frames are unauthenticated, and a single frame cannot
+        // establish a property of the AP.
+        assert!(!e.all_fast_transition(), "one of two is not 'all'");
+        assert!(e.mixed(), "{e:?}");
         // Scoping to another BSS must produce nothing, not the neighbour's evidence.
-        assert_eq!(ft_evidence(&p, Some("de:ad:be:ef:00:01"), ).joins(), 0);
-        // and a join frame with no FT elements is evidence of absence, which is the other answer
-        let plain = mgmt(2, 10, &ie(0, b"x"));
-        fs::write(&p, pcap_of(105, &[plain])).unwrap();
+        assert_eq!(ft_evidence(&p, Some("de:ad:be:ef:00:01")).joins(), 0);
+
+        // A join frame whose elements run past the capture is counted as a join and NOT as readable:
+        // "no FTIE" from a truncated walk is not evidence of absence.
+        let truncated = mgmt(0, 4, &[48u8, 200, 1, 2, 3]);
+        fs::write(&p, pcap_of(105, &[truncated.clone(), truncated])).unwrap();
         let e2 = ft_evidence(&p, Some("02:00:5e:10:00:a3"));
-        assert_eq!((e2.joins(), e2.ftie, e2.fast_transition()), (1, 0, false));
+        assert_eq!((e2.joins(), e2.readable, e2.ft_frames), (2, 0, 0), "{e2:?}");
+        assert!(!e2.all_fast_transition() && !e2.mixed(), "nothing is readable");
+        assert!(
+            explain_join_traffic(&JoinTraffic { eapol: 0, auth: 0, reassoc: 2 }, &e2)
+                .contains("cannot say"),
+            "a window with no readable join must not pick a cause"
+        );
+
+        // Two clean non-FT joins: that IS evidence of absence, and the other answer.
+        let plain = mgmt(2, 10, &ie(0, b"x"));
+        fs::write(&p, pcap_of(105, &[plain.clone(), plain])).unwrap();
+        let e3 = ft_evidence(&p, Some("02:00:5e:10:00:a3"));
+        assert_eq!((e3.readable, e3.ft_frames), (2, 0));
+        assert!(explain_join_traffic(
+            &JoinTraffic { eapol: 0, auth: 1, reassoc: 2 }, &e3
+        )
+        .contains("802.11r is not the reason"));
+
+        // And two readable FT joins is the case the definitive sentence is for.
+        let fast = mgmt(2, 10, &cat(&[ie(55, &[3, 0, 0]), ie(54, &[1, 2])]));
+        fs::write(&p, pcap_of(105, &[fast.clone(), fast])).unwrap();
+        let e4 = ft_evidence(&p, Some("02:00:5e:10:00:a3"));
+        assert!(e4.all_fast_transition(), "{e4:?}");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -3246,7 +3377,7 @@ exit 0
         let j = ft_evidence(&recorded("join.pcap"), None);
         assert_eq!((j.assoc, j.reassoc), (2, 0), "join.pcap: {j:?}");
         assert_eq!((j.ftie, j.mdid, j.rsnxe, j.pmkids), (0, 0, 0, 0), "{j:?}");
-        assert!(!j.fast_transition());
+        assert!(!j.all_fast_transition() && !j.mixed());
         let l = ft_evidence(&recorded("live.pcap"), None);
         assert_eq!((l.assoc, l.reassoc), (10, 0), "live.pcap: {l:?}");
         assert_eq!((l.ftie, l.mdid), (0, 0), "{l:?}");
