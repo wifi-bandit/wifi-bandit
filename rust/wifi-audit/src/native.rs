@@ -747,6 +747,108 @@ pub fn client_from_stdin() -> String {
     line.trim().to_string()
 }
 
+/// What join activity a capture actually contains, so an empty result can be *interpreted* instead
+/// of guessed at. Three states look identical in "no hashes" and mean different things:
+///   * nothing joined at all            -> the window was too short / the BSS is idle
+///   * joins happened, no EAPOL at all  -> either the listen missed a ~50 ms handshake, or the AP
+///                                         uses 802.11r fast transition and reassociation carries
+///                                         no EAPOL at all. The two are not distinguishable from
+///                                         these counts, and the message says so rather than picking
+///                                         one - see `explain_join_traffic`.
+///   * EAPOL present but no usable pair -> other BSSs, or incomplete M1-M4
+#[derive(Debug, PartialEq, Default)]
+pub struct JoinTraffic {
+    pub eapol: usize,
+    pub auth: usize,
+    pub reassoc: usize,
+}
+
+/// Parse tshark's two-column output (type_subtype, eapol.type) into counts. Pure, because the
+/// interpretation below is exactly the kind of conclusion that must not depend on a live radio to
+/// be tested.
+pub fn parse_join_counts(rows: &str) -> JoinTraffic {
+    let mut t = JoinTraffic::default();
+    for line in rows.lines() {
+        let f: Vec<&str> = line.split('\t').collect();
+        if f.len() < 2 {
+            continue;
+        }
+        if !f[1].trim().is_empty() {
+            t.eapol += 1;
+        }
+        match hex_u32(f[0]) {
+            Some(0x0b) => t.auth += 1,
+            Some(0x02) => t.reassoc += 1,
+            _ => {}
+        }
+    }
+    t
+}
+
+pub const JOIN_TRAFFIC_FILTER: &str =
+    "wlan.fc.type_subtype==0x0b || wlan.fc.type_subtype==0x02 || wlan.fc.type_subtype==0x00 || eapol";
+
+pub fn join_traffic(pcap: &Path) -> Option<JoinTraffic> {
+    if !pcap.is_file() {
+        return None;
+    }
+    let targs: Vec<String> = vec![
+        "-r".to_string(),
+        pcap.display().to_string(),
+        "-Y".to_string(),
+        JOIN_TRAFFIC_FILTER.to_string(),
+        "-T".to_string(),
+        "fields".to_string(),
+        "-e".to_string(),
+        "wlan.fc.type_subtype".to_string(),
+        "-e".to_string(),
+        "eapol.type".to_string(),
+    ];
+    let (tsv, _, ok) = capped(&PathBuf::from("tshark"), &targs, Duration::from_secs(300));
+    if !ok {
+        return None;
+    }
+    Some(parse_join_counts(&tsv))
+}
+
+/// Turn join counts into the sentence the operator needs. Deliberately refuses to call FT-protected
+/// traffic "hardened" or "failed": on an 802.11r network no passive listen can produce a 4-way
+/// handshake, and reporting that as a tool failure would send the operator after the wrong thing.
+pub fn explain_join_traffic(t: &JoinTraffic) -> String {
+    if t.eapol > 0 && t.reassoc == 0 && t.auth == 0 {
+        return "EAPOL frames were seen but no association traffic, so any handshake was incomplete \
+                in this window - widen --seconds."
+            .to_string();
+    }
+    if t.eapol == 0 && (t.reassoc > 0 || t.auth > 0) {
+        // Two causes, and this tool CANNOT currently tell them apart: either the handshakes happened
+        // and the listen missed them (a 4-way is ~50 ms, and hopping spends most of its time on other
+        // channels), or the network uses 802.11r fast transition and reassociation genuinely carries
+        // no EAPOL exchange. Confirming the second needs the MDID inside the RSNXE, and tshark 4.6
+        // exposes no such field (`wlan.rsn.mdid` is invalid), so asserting it here would be a guess
+        // dressed as a finding. Say both, and say which action separates them.
+        return format!(
+            "clients joined ({} reassociation, {} auth) but NOT ONE 4-way handshake was seen. Two \
+             causes fit and they need different fixes: (a) the handshake happened and this listen \
+             missed it - a 4-way is ~50 ms, so lock one channel and listen longer rather than \
+             hopping; or (b) the AP uses 802.11r fast transition, where reassociation carries no \
+             EAPOL at all and no passive capture can ever yield a 22000. Distinguish them with a \
+             long LOCKED listen: (a) then produces hashes, (b) never does.",
+            t.reassoc, t.auth
+        );
+    }
+    if t.eapol == 0 && t.reassoc == 0 && t.auth == 0 {
+        return "no join activity of any kind was heard in this window: the BSS was idle, or the \
+                channel estimate put us somewhere else. Re-survey wide (--chan 0) and widen --seconds."
+            .to_string();
+    }
+    format!(
+        "{} EAPOL, {} reassociation and {} auth frames were heard, so joins are happening with \
+         handshakes - none completed for the pinned target in this window.",
+        t.eapol, t.reassoc, t.auth
+    )
+}
+
 /// Native menu 1 = PASSIVE harvest. Listen on the target's channel and convert whatever EAPOL
 /// traffic occurs naturally; transmit nothing.
 ///
@@ -776,9 +878,18 @@ fn passive_harvest(t: &Tools, cfg: &Cfg, target: &str, work: &Path, country: &st
     }
     println!("  digests for the pinned target: {} (of {total} captured)", scoped.len());
     if scoped.is_empty() {
-        println!("       nothing yet. No frames were sent, so this is NOT a hardened-network finding -");
-        println!("       it only means no handshake happened on this channel in the window.");
-        println!("       Widen --seconds, or use menu 2 if the operator accepts a deauth.");
+        println!("       nothing yet, and no frames were transmitted - so this is NOT by itself a");
+        println!("       hardened-network finding. What the window actually contained:");
+        match join_traffic(&raw) {
+            Some(t) => {
+                println!(
+                    "       {} EAPOL / {} reassociation / {} auth frames",
+                    t.eapol, t.reassoc, t.auth
+                );
+                println!("       {}", explain_join_traffic(&t));
+            }
+            None => println!("       (could not decode the capture to explain the empty result)"),
+        }
         return 1;
     }
     let stamp = std::time::SystemTime::now()
@@ -1650,6 +1761,34 @@ mod tests {
         assert_eq!(uniq.len(), 4, "explanations collapsed into one: {msgs:?}");
         assert!(msgs[1].contains("cc:cc:cc:cc:cc:cc"), "must name the BSS to re-aim at");
         assert!(msgs[0].contains("still associated"));
+    }
+
+    #[test]
+    fn an_empty_harvest_explains_itself_instead_of_shrugging() {
+        // tshark columns are: type_subtype <TAB> eapol.type
+        let idle = parse_join_counts("0x0008\t\n0x0008\t\n");
+        assert_eq!(idle, JoinTraffic { eapol: 0, auth: 0, reassoc: 0 });
+        assert!(explain_join_traffic(&idle).contains("no join activity"));
+
+        // fast transition: clients reassociate, and not one EAPOL frame exists to capture
+        let ft = parse_join_counts("0x0002\t\n0x0002\t\n0x000b\t\n");
+        assert_eq!(ft, JoinTraffic { eapol: 0, auth: 1, reassoc: 2 });
+        let msg = explain_join_traffic(&ft);
+        // it must name BOTH candidate causes and the action that separates them - asserting fast
+        // transition outright would be a guess, since no available field proves it
+        assert!(msg.contains("802.11r fast transition"), "{msg}");
+        assert!(msg.contains("missed it"), "{msg}");
+        assert!(msg.contains("LOCKED"), "must tell the operator how to tell the causes apart: {msg}");
+
+        // a genuine 4-way in progress but never completed
+        let partial = parse_join_counts("\t3\n\t3\n\t1\n");
+        assert_eq!(partial.eapol, 3);
+        assert!(explain_join_traffic(&partial).contains("incomplete"));
+
+        // joins AND handshakes, just not for the pinned target
+        let mixed = parse_join_counts("0x000b\t\n\t3\n\t3\n\t3\n\t3\n");
+        assert_eq!(mixed, JoinTraffic { eapol: 4, auth: 1, reassoc: 0 });
+        assert!(explain_join_traffic(&mixed).contains("none completed for the pinned target"));
     }
 
     #[test]
