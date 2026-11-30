@@ -73,6 +73,30 @@ Not created yet. Build it through UTM's **New VM wizard**, not a hand-written bu
 - Hand-written legacy bundles work for `Backend: QEMU` (see the CVE lab notes) but the
   `UTMLegacyAppleConfiguration` key layout is uncharted. Don't guess it again.
 
+## The panel (`rust/wifi-gui`)
+
+`cargo run --release` in `rust/wifi-gui`. What it does that the CLI does not:
+
+- **One row per SSID.** This mesh answers a survey with ~10 BSSIDs for 2 SSIDs, so the list groups
+  them: signal from the strongest node, the channels the nodes sit on, clients summed. The nodes stay
+  individually addressable inside the group, because a deauth needs one BSSID and one channel. Two
+  cloaked (empty-SSID) BSSIDs are deliberately **not** merged into one "hidden network" row — they may
+  have different owners.
+- **Live survey.** Re-runs the window after window. Each pass *replaces* the list, so a BSS that
+  stops being heard disappears; selection is re-found by BSSID and the ownership marks survive. There
+  is a short gap per pass while the firmware reloads — the pass counter is shown, the gap is not
+  hidden.
+- **Batches run in sequence, visibly.** "Harvest every network" queues one passive listen per access
+  point. **"Deauth my networks" only queues access points you have marked as yours**, and only those
+  with an observed station — with no address the frame would have to be broadcast, which drops every
+  client on the band including this Mac. Both show a confirmation listing every target by BSSID,
+  channel and ESSID before anything is transmitted, and the queue keeps its per-job state on screen
+  while it runs. The survey sees neighbours' networks; a button must not be able to attack them.
+- **Paths.** Captures default to `~/Library/Application Support/Wi-Fi Audit/Captures`, created 0700 at
+  launch, with a native **Choose folder…** panel. A world-writable directory (e.g. `/tmp`) is refused
+  by the tool and that is correct — a `.22000` is a password under attack, and anyone could read or
+  plant one there — so the panel offers a picker and a "Default" button instead of only a refusal.
+
 ## Native path (no VM, no root) — preferred for capture
 
 ```bash
