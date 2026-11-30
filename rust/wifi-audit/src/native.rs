@@ -130,9 +130,9 @@ pub fn contention() -> Option<String> {
         return None;
     }
     Some(format!(
-        "the adapter is already claimed by another userspace driver:\n       {}\n       \
-         Only one process can own this card. Stop it (Ctrl-C the mt76-up.sh terminal, or kill the \
-         Kismet server) and run again.",
+        "another userspace driver holds the adapter:\n       {}\n       \
+         one process can own the card at a time. stop it (the mt76-up.sh terminal, or the Kismet \
+         server) and run again.",
         holders.join("\n       ")
     ))
 }
@@ -608,9 +608,9 @@ pub fn capture(t: &Tools, chan: Option<u32>, secs: u64, country: &str, out: &Pat
             None => "the hopped bands".to_string(),
         };
         return Err(format!(
-            "no frames at all were heard on {where_} in {secs}s. The radio opened fine - this reads \
-             as an empty channel, NOT a broken adapter or a blocked country code. Re-survey wide \
-             (--chan 0) before concluding anything about the target."
+            "no frames were heard on {where_} in {secs}s. the adapter opened normally, so this is an \
+             empty channel rather than a fault or a blocked country code. re-survey wide (--chan 0) \
+             before drawing a conclusion about the target."
         ));
     }
     Ok(())
@@ -828,12 +828,12 @@ pub fn explain_join_traffic(t: &JoinTraffic) -> String {
         // exposes no such field (`wlan.rsn.mdid` is invalid), so asserting it here would be a guess
         // dressed as a finding. Say both, and say which action separates them.
         return format!(
-            "clients joined ({} reassociation, {} auth) but NOT ONE 4-way handshake was seen. Two \
-             causes fit and they need different fixes: (a) the handshake happened and this listen \
-             missed it - a 4-way is ~50 ms, so lock one channel and listen longer rather than \
-             hopping; or (b) the AP uses 802.11r fast transition, where reassociation carries no \
-             EAPOL at all and no passive capture can ever yield a 22000. Distinguish them with a \
-             long LOCKED listen: (a) then produces hashes, (b) never does.",
+            "clients joined ({} reassociation, {} auth) but no 4-way handshake was seen. two causes \
+             fit and they need different fixes: (a) the handshake happened and this listen missed it \
+             - a 4-way lasts about 50 ms, so lock one channel and listen longer rather than hopping; \
+             or (b) the AP uses 802.11r fast transition, where reassociation carries no EAPOL and no \
+             passive capture can yield a 22000. a long listen on one channel separates them: (a) then \
+             produces hashes, (b) does not.",
             t.reassoc, t.auth
         );
     }
@@ -861,7 +861,7 @@ pub fn explain_join_traffic(t: &JoinTraffic) -> String {
 /// It is also the right tool when a deauth-driven capture misses the rejoin because the client roamed
 /// onto a BSS or channel the follow-up listen did not cover.
 fn passive_harvest(t: &Tools, cfg: &Cfg, target: &str, work: &Path, country: &str) -> i32 {
-    println!("  passive harvest on ch {} for {}s - listening only, NOTHING is transmitted", cfg.chan, cfg.secs);
+    println!("  passive harvest on ch {} for {}s - listening only, nothing is transmitted", cfg.chan, cfg.secs);
     println!("  (on a mesh, clients roam: a longer window is usually more effective than a deauth)");
     let raw = work.join("harvest.pcap");
     if let Err(e) = capture(t, Some(cfg.chan), cfg.secs, country, &raw) {
@@ -878,8 +878,8 @@ fn passive_harvest(t: &Tools, cfg: &Cfg, target: &str, work: &Path, country: &st
     }
     println!("  digests for the pinned target: {} (of {total} captured)", scoped.len());
     if scoped.is_empty() {
-        println!("       nothing yet, and no frames were transmitted - so this is NOT by itself a");
-        println!("       hardened-network finding. What the window actually contained:");
+        println!("       no hash. nothing was transmitted, so this is not by itself evidence of a");
+        println!("       hardened network. what the window contained:");
         match join_traffic(&raw) {
             Some(t) => {
                 println!(
@@ -907,7 +907,7 @@ fn passive_harvest(t: &Tools, cfg: &Cfg, target: &str, work: &Path, country: &st
         if let Ok(b) = fs::read(&raw) {
             let d = cfg.out.join(name);
             let _ = write_secure(&d, &b);
-            println!("       [WARN] kept channel-locked raw capture: {}", d.display());
+            println!("       warning: kept channel-locked raw capture: {}", d.display());
         }
     }
     0
@@ -944,7 +944,7 @@ fn native_handshake(
         }
         Ok(ClientPick::NoneObserved) => {
             println!("  no client seen for {target} in the survey window - widen --seconds, or the");
-            println!("  station is asleep. Without a client MAC there is nothing to unicast-deauth.");
+            println!("  station is asleep. without a client MAC there is nothing to unicast-deauth.");
             return 1;
         }
         Ok(ClientPick::NotOnTarget(c)) => {
@@ -972,7 +972,7 @@ fn native_handshake(
         return 1;
     }
     println!("  injecting 4 deauths (300 ms apart) at {client} on {target}, recording while transmitting");
-    println!("  [WARN] this disconnects that client; if it is THIS Mac, the network blinks");
+    println!("  warning: this disconnects that client; if it is this machine, the connection drops briefly");
     let frames: Vec<Vec<u8>> = (0..4).map(|i| deauth_frame(cl, ap, i)).collect();
     let fp = work.join("deauth.pcap");
     if let Err(e) = fs::write(&fp, write_pcap(&frames)) {
@@ -991,8 +991,8 @@ fn native_handshake(
             for l in o.lines().filter(|l| l.contains("sent ") || l.contains("acked")) {
                 println!("       {l}");
             }
-            println!("       (0 acked is EXPECTED here: mt76x2u reports no TX status ACK without a");
-            println!("        station entry. Judge by the effect in the capture, not by that count.)");
+            println!("       (0 acked is expected: mt76x2u reports no tx status ack without a");
+            println!("        station entry. judge by the effect in the capture, not by that count.)");
         }
         Err(e) => {
             println!("  {e}");
@@ -1063,7 +1063,7 @@ fn native_handshake(
             let d = cfg.out.join(format!("native-raw.{stamp}.{name}"));
             if let Ok(b) = fs::read(p) {
                 let _ = write_secure(&d, &b);
-                println!("       [WARN] kept channel-locked raw capture: {}", d.display());
+                println!("       warning: kept channel-locked raw capture: {}", d.display());
             }
         }
     }
@@ -1160,15 +1160,15 @@ pub fn explain_empty(r: &EmptyReason, target: &str, client: &str, country: &str)
              ignores unauthenticated deauth. Check the AP's PMF setting before concluding anything \
              about it - see the RSN caps printed above."),
         EmptyReason::Roamed(b) => format!(
-            "{client} LEFT {target} - the deauth worked - and reassociated to {b}, which this tool \
-             can hear. The handshake is on THAT bssid, so the scope filter correctly dropped it. \
-             Re-run with --bssid {b} to capture it, or accept that on a mesh the pin-the-BSSID model \
-             loses handshakes to roaming."),
+            "{client} left {target}, so the deauth took effect, and reassociated to {b}, which this \
+             tool can hear. the handshake is on that bssid, so the scope filter correctly dropped it. \
+             re-run with --bssid {b} to capture it; on a mesh, pinning one bssid loses handshakes to \
+             roaming."),
         EmptyReason::ClientUnheard => format!(
-            "{client} is no longer visible on {target}, but it was not seen anywhere in the follow-up \
-             capture either. It most likely moved to a channel this radio will not tune under country \
-             {country} (DFS channels are refused outright by uwifi), so the reauth happened out of \
-             earshot. Try a 2.4 GHz target, or a country setting that permits the channel."),
+            "{client} is no longer visible on {target}, and it was not seen anywhere in the follow-up \
+             capture either. it most likely reassociated on a channel this listen did not cover (it \
+             watched one channel under country {country}), so the reauth happened out of earshot. \
+             a wider follow-up listen, or a target that does not roam, is the next step."),
         EmptyReason::TargetGone => format!(
             "{target} itself was absent from the follow-up capture: the BSS changed channel or moved \
              to a radar channel. Re-survey and re-aim; the previous lock is no longer where it lives."),
@@ -1250,7 +1250,7 @@ pub fn run_with(t: &Tools, cfg: &Cfg, ask: fn() -> String) -> i32 {
     let devs = parse_list(&o);
     if devs.is_empty() {
         println!("  no supported USB Wi-Fi adapter is visible to the userspace driver.");
-        println!("  Check the bus FIRST - this card has been seen to drop off a shared hub:");
+        println!("  check the bus first; this card has been seen to drop off a shared hub:");
         println!("      ioreg -p IOUSB -l -w0 | grep -E '3725|30226'   # MediaTek 0e8d:7612");
         println!("  helper output: {}", o.lines().next().unwrap_or(""));
         return 1;
@@ -1804,7 +1804,7 @@ mod tests {
         // transition outright would be a guess, since no available field proves it
         assert!(msg.contains("802.11r fast transition"), "{msg}");
         assert!(msg.contains("missed it"), "{msg}");
-        assert!(msg.contains("LOCKED"), "must tell the operator how to tell the causes apart: {msg}");
+        assert!(msg.contains("one channel"), "must say how to tell the causes apart: {msg}");
 
         // a genuine 4-way in progress but never completed
         let partial = parse_join_counts("\t3\n\t3\n\t1\n");
@@ -1832,8 +1832,8 @@ mod tests {
         // opens fine, hears nothing, writes no pcap (uwifi creates it lazily)
         let e = capture(&mk("echo Opening adapter 0 and loading firmware..."), Some(9), 2, "PL", &out)
             .expect_err("no file must be an error");
-        assert!(e.contains("no frames at all were heard"), "{e}");
-        assert!(e.contains("NOT a broken adapter") || e.contains("NOT a blocked"), "{e}");
+        assert!(e.contains("no frames were heard"), "{e}");
+        assert!(e.contains("rather than a fault or a blocked country code"), "{e}");
         // a real device failure must NOT be described as an empty channel
         let e2 = capture(
             &mk("echo 'could not open adapter 0: could not claim interface 0: Access denied' 1>&2"),
