@@ -12,6 +12,23 @@
 //! hcxdumptool, aireplay, wash, tshark - invoked by name. Rust orchestrates; it does
 //! not pretend to speak 802.11.
 //!
+//! TWO RADIO BACKENDS (see `native.rs` for the reasoning):
+//!   guest  - the original Linux path above, as root, typically in the UTM Kali guest.
+//!   native - macOS without root or a VM: Kismet's userspace `uwifi` runs the Linux mt76x2u
+//!            driver on libusb, giving monitor capture AND frame injection on the MT7612U.
+//!            Verified on hardware 2026-11-29: a deauth burst deassociated a real client and the
+//!            reconnect was captured into a hashcat 22000 hash on the same machine.
+//!            Native deliberately does NOT do PMKID: the injection primitive is proven, the
+//!            RSNXE frame is not, and a wrong KDE is indistinguishable from a hardened AP.
+//! The backend is chosen, not requested: native on macOS when uwifi and its firmware are found,
+//! otherwise the Linux path - so existing usage is unchanged. `$WIFI_AUDIT_BACKEND=guest|native`
+//! overrides, `$WIFI_AUDIT_COUNTRY` sets the regulatory code, and the station to deauth arrives on
+//! stdin like the guest path. No new flags, because the GUI is the primary caller and two ways to
+//! say one thing is two ways to drift apart. The one card has one owner: if another userspace driver
+//! holds it, every native call
+//! fails with an EACCES that looks like a permission problem, so `native::contention` names the
+//! owning process before any radio work starts.
+//!
 //! SECURITY POSTURE, stated so the next reader does not re-litigate it. Hardening is
 //! frozen; ten automated review rounds produced real fixes (parser column semantics,
 //! fail-open verdicts, an inverted PMF bit, argv construction, root scratch placement,
@@ -34,6 +51,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread::sleep;
 use std::time::Duration;
+
+mod native;
 
 // ----------------------------------------------------------------- model
 
@@ -796,7 +815,7 @@ fn safe_essid_for_eval(s: &str) -> bool {
 
 // ----------------------------------------------------------------- config
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Cfg {
     ssid: String,
     bssid: String,
@@ -809,6 +828,11 @@ struct Cfg {
     auto: String,
     wordlist: String,
     json: bool,
+    // Regulatory country for the native backend, from $WIFI_AUDIT_COUNTRY. NOT a flag: the GUI is
+    // the primary caller and it configures the child through the environment, the same way it pipes
+    // the picked station on stdin. Empty means do not pass -C at all, so channels 12/13 stay
+    // passive-only - which is a different thing from passing a wrong code.
+    country: String,
 }
 
 fn value_at(args: &[String], at: usize, k: &str) -> Result<String, String> {
@@ -842,6 +866,17 @@ fn parse_args() -> Result<Cfg, String> {
     if c.out.as_os_str().is_empty() {
         c.out = PathBuf::from(env::var("HOME").unwrap_or_else(|_| ".".into())).join("captures");
     }
+    // Country comes from the environment, not argv. A typo here is refused loudly and then dropped
+    // rather than passed through: a garbage code to uwifi can silently restrict which channels the
+    // radio is allowed to use, and a survey that quietly skips the target channel looks identical to
+    // "nobody is home".
+    c.country = env::var("WIFI_AUDIT_COUNTRY").unwrap_or_default().trim().to_ascii_uppercase();
+    if !c.country.is_empty()
+        && (c.country.len() != 2 || !c.country.chars().all(|ch| ch.is_ascii_alphabetic()))
+    {
+        eprintln!("[WARN] ignoring WIFI_AUDIT_COUNTRY='{}' (needs a two-letter code like PL)", c.country);
+        c.country = String::new();
+    }
     if !c.bssid.is_empty() {
         c.bssid = normalize_mac(&c.bssid).ok_or_else(|| format!("--bssid must be aa:bb:cc:dd:ee:ff or aabbccddeeff, got '{}'", c.bssid))?;
     }
@@ -867,6 +902,17 @@ wifi-audit - recon, feasibility verdict, then a menu of what actually applies
   --wordlist FILE   wordlist for the dictionary attack (action 3);
                     default: /usr/share/wordlists/rockyou.txt
   --parse-csv FILE  resolve a target from a saved survey: no radio, no root
+
+  ENVIRONMENT (not flags - the GUI configures the child this way)
+  WIFI_AUDIT_BACKEND  guest | native. Default is auto: native on macOS when uwifi and its
+                      firmware are found, otherwise the Linux guest path.
+  WIFI_AUDIT_COUNTRY  two-letter regulatory code for the native backend, e.g. PL. Unset means
+                      no -C is passed, leaving channels 12/13 passive-only.
+  UWIFI_BIN, UWIFI_FW_DIR  override where the userspace driver and MT7662 firmware live.
+
+  On the native backend menu 2 reads the station to unicast-deauth from STDIN, the same contract
+  the guest path already uses. Blank (or closed stdin) deauths the first station observed on the
+  target; a group address is refused, and PMKID (menu 1) is guest-only.
 
   With neither --ssid nor --bssid, the tool surveys and then shows a numbered
   menu of every BSS in range so you pick the target interactively.
@@ -1190,6 +1236,28 @@ fn main() {
             }
             Resolution::Multiple(_) => std::process::exit(1),
         }
+    }
+
+    // ---- backend selection. Native needs NO root, so this branch must sit ABOVE the uid()
+    // check below, not after it: putting it lower is the mistake that would make the rootless
+    // path unreachable and re-create the "run as root" demand for a USB card that works fine as
+    // an ordinary user.
+    // No --backend flag: the tool decides. Native where it can actually run (macOS plus a
+    // discoverable uwifi plus its firmware), otherwise the Linux path exactly as before.
+    // $WIFI_AUDIT_BACKEND=guest|native overrides, for when the auto-rule's premises are unusual -
+    // e.g. forcing the guest path on a Mac that has both available.
+    let auto_native = env::consts::OS == "macos" && native::discover().is_ok();
+    let want_native = match env::var("WIFI_AUDIT_BACKEND").unwrap_or_default().as_str() {
+        "guest" => false,
+        "native" => true,
+        _ => auto_native,
+    };
+    if want_native && env::consts::OS != "macos" {
+        eprintln!("the native backend is macOS-only (uwifi over libusb); use the guest path here");
+        std::process::exit(2);
+    }
+    if want_native {
+        std::process::exit(native::run(&cfg));
     }
 
     if uid() != 0 { eprintln!("run as root (needs monitor mode + injection)"); std::process::exit(1); }

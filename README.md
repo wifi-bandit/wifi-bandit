@@ -24,7 +24,18 @@ Read off the host while `en0` was a client of it:
 - **MediaTek MT7612U** — `lsusb` id `0e8d:7612`, found in `ioreg -p IOUSB`.
   Linux driver `mt76x2u`; needs `mediatek/mt7662.bin` + `mt7662_rom_patch.bin`.
   Monitor mode + frame injection, dual-band WiFi 5 (no 6 GHz).
-- **No macOS driver exists for it** — all radio work happens in the Kali guest.
+- **macOS paths (corrected 2026-11-29 — "no macOS driver exists" was wrong):**
+  - `~/devel/mt76-osx-goldengate` is my own rootless port of `mt76` (RX/scan + verified TX,
+    **station mode only — no monitor mode**, so it cannot do the audit's capture/deauth).
+  - Kismet's `usbwifi` datasource does **monitor-mode capture** on macOS, rootless: verified with
+    this exact card (`kismet_cap_usbwifi --list` → `mt76x2-0 (mt76x2u (0e8d:7612))`, 2 444 frames,
+    31 devices, target seen). Kismet the server is **passive only** (no inject API); frame TX is
+    in the standalone `uwifi inject -r`.
+  - **Only one owner per card.** If `mt76wland` is running, Kismet/`uwifi` fail with
+    `could not claim interface 0: Access denied` — check `pgrep -fl mt76` before debugging.
+  - Kali in UTM stays the fallback for monitor-mode TX until native injection is proven on air.
+- The 2.4 GHz beacon is **`LAB_WIFI_ROUTER_2.4`**, not `LAB_WIFI_ROUTER`; `--ssid LAB_WIFI_ROUTER`
+  matches nothing. PMF is **optional, not required** (`wpa_mfp_required=0, supported=1`).
 - Plug it into a **direct port**, not the Genesys hub it was on (shared with webcam,
   mic, keyboard, T7). Hub bandwidth is a real suspect for dropped RX bursts.
 - No ethernet cable run. Fine: work offline during the attack, or USB-tether a phone
@@ -59,10 +70,39 @@ Not created yet. Build it through UTM's **New VM wizard**, not a hand-written bu
 - Hand-written legacy bundles work for `Backend: QEMU` (see the CVE lab notes) but the
   `UTMLegacyAppleConfiguration` key layout is uncharted. Don't guess it again.
 
+## Native path (no VM, no root) — preferred for capture
+
+```bash
+cd rust/wifi-audit && cargo build --release
+export WIFI_AUDIT_COUNTRY=PL          # regulatory code; unset leaves ch 12/13 passive
+
+./target/release/wifi-audit --seconds 25                          # survey, both bands, table
+./target/release/wifi-audit --chan 0 --seconds 25 --json          # machine-readable (what the GUI uses)
+echo 02:00:5e:10:00:a2 | \
+  ./target/release/wifi-audit --chan 1 --bssid 02:00:5E:10:00:A1 --auto 2 \
+      --out ../captures-native                                    # deauth that client, capture the reconnect
+./target/release/wifi-audit --bssid 02:00:5e:10:00:a1 --auto 3 \
+    --wordlist ../wordlists/<list>.txt --out ../captures-native    # crack on this Mac's GPU
+```
+
+Backend choice is **not a flag**: native is selected automatically on macOS when `uwifi` and its
+firmware are found (`WIFI_AUDIT_BACKEND=guest|native` overrides; `UWIFI_BIN`/`UWIFI_FW_DIR` point at
+the build). The station to deauth is read from **stdin**, the same contract the guest path already
+uses — which is also what the GUI pipes. Needs `hcxpcapngtool`, `tshark`, `hashcat` on PATH.
+
+**PMKID (`--auto 1`) is guest-only**: the injection primitive is verified on this card, the
+RSNXE/PMKID frame is not, and a wrong KDE fails silently — the AP simply never emits a PMKID, which
+looks exactly like a hardened network.
+
+If a native job reports `could not claim interface 0: Access denied`, that is **not** a permissions
+problem: another userspace driver owns the single-occupancy card. `pgrep -fl mt76` and stop the
+real-radio `mt76wland` (the `build/sim/` one does not count) or the Kismet server first. The tool
+checks this itself and names the holder.
+
 ## Run the guest check first
 
 ```bash
-sudo ./bin/kali-wifi-passthrough-check.sh --ssid LAB_WIFI_ROUTER --target --out captures
+sudo ./bin/kali-wifi-passthrough-check.sh --ssid LAB_WIFI_ROUTER_2.4 --target --out captures
 ```
 
 `--out` defaults to the cwd; `--out captures` (relative) is fine and is the recommended

@@ -1,11 +1,16 @@
 //! wifi-gui - native (egui/eframe) control panel for the WiFi audit, on the Mac.
 //!
-//! Architecture (settled with the operator):
-//!   * The MT7612U has no macOS driver, so all radio work runs in the Kali guest,
-//!     reached over SSH. The USB card is passed to the guest by UTM (its
-//!     Virtualization.framework device-access entitlement) - this app does NOT
-//!     virtualise, it orchestrates: it drives `wifi-audit --json` on the guest and
-//!     reads the SAME output the CLI does, so there is exactly one parser.
+//! Architecture (revised 2026-11-29 - the original note here was wrong and cost real time):
+//!   * There is no APPLE kernel driver for the MT7612U, but that is not the same as the card being
+//!     unusable on macOS. Two userspace paths drive it: Kismet's bundled `uwifi` (monitor mode +
+//!     injection, verified on this machine including a real deauth and a WPA*02 handshake, with no
+//!     root and no VM) and the operator's own `~/devel/mt76-osx-goldengate` (station mode). Only
+//!     one process can own the card at a time - `local_usb` surfaces that, because the resulting
+//!     "Access denied" otherwise reads as a permissions bug.
+//!   * So the radio backend is a CHOICE, not an assumption: `native` runs wifi-audit on this Mac,
+//!     `guest` SSHes to Kali as before. Both read the SAME `wifi-audit --json` output, so there is
+//!     still exactly one parser. Native does not implement PMKID, and the PMKID button is disabled
+//!     in that mode rather than left to fail quietly - a silent no-op was already a fixed bug here.
 //!   * Cracking has two backends: the local machine, or a remote GPU host reached
 //!     over SSH (the 4090). A captured .22000 is pulled from the guest and pushed
 //!     to the chosen backend; the guest itself has no usable GPU.
@@ -25,6 +30,11 @@ use std::io::Write;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::thread;
+use std::{env, path::PathBuf};
+
+mod interface;
+#[cfg(target_os = "macos")]
+mod local_usb;
 
 // ---------------------------------------------------------------- command building
 
@@ -34,12 +44,148 @@ fn valid_mac(s: &str) -> bool {
     raw.len() == 12 && raw.chars().all(|c| c.is_ascii_hexdigit())
 }
 
+fn is_unicast_station(mac: &str) -> bool {
+    // Surveys provide six colon-separated hexadecimal octets. The low bit of the
+    // first octet marks group addresses, including the broadcast address.
+    mac.len() == 17
+        && mac.split(':').all(|octet| {
+            octet.len() == 2 && octet.bytes().all(|byte| byte.is_ascii_hexdigit())
+        })
+        && mac != "00:00:00:00:00:00"
+        && u8::from_str_radix(&mac[..2], 16).is_ok_and(|first| first & 1 == 0)
+}
+
 /// Single-quote a value for the remote (POSIX) shell so it is treated as one literal
 /// word. A stray ' is neutralised by the standard '\'' dance. This is the ONLY place
 /// untrusted-ish config text becomes a command argument.
 fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
+
+/// Is the native backend even possible here? True only on macOS and only when the userspace
+/// driver binary can be found - the point is that the GUI does not offer a radio path that would
+/// fail on first use.
+fn native_available() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        local_usb::uwifi_path().is_some()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
+/// wifi-audit on THIS machine. The GUI is built beside it in the repo, but a Finder launch has no
+/// cargo target dir on PATH, so probe the known build locations before falling back to PATH lookup.
+fn default_audit_local() -> String {
+    if let Some(p) = env::var_os("WIFI_AUDIT_BIN") {
+        let pb = PathBuf::from(&p);
+        if pb.is_file() {
+            return pb.display().to_string();
+        }
+    }
+    let home = env::var("HOME").unwrap_or_default();
+    for rel in [
+        "devel/cybertoolkit/lab/wifi-pentest/rust/wifi-audit/target/release/wifi-audit",
+        "devel/cybertoolkit/lab/wifi-pentest/rust/wifi-audit/target/debug/wifi-audit",
+    ] {
+        let p = PathBuf::from(&home).join(rel);
+        if p.is_file() {
+            return p.display().to_string();
+        }
+    }
+    "wifi-audit".to_string()
+}
+
+/// Validate the two free-text fields the native path forwards to a non-shell execve. Neither goes
+/// through a shell here, but both end up as argv of a privileged-ish radio tool, so keep them to a
+/// strict shape rather than trusting the settings field.
+fn valid_country(s: &str) -> bool {
+    s.len() == 2 && s.chars().all(|c| c.is_ascii_alphabetic())
+}
+
+fn valid_local_path(s: &str) -> bool {
+    !s.contains('\0') && !s.contains('\n') && s.len() < 512
+}
+
+/// The environment the native child runs with. These two names are now the ENTIRE contract between
+/// wifi-gui and wifi-audit for backend choice and regulatory code - there are no flags - so they are
+/// produced in one place that the dispatch and the tests both use. A rename on either side would
+/// otherwise be silent: the child would quietly fall back to auto-detection and no country.
+fn native_env(country: &str) -> Vec<(String, String)> {
+    let mut e = vec![("WIFI_AUDIT_BACKEND".to_string(), "native".to_string())];
+    if !country.is_empty() {
+        e.push(("WIFI_AUDIT_COUNTRY".to_string(), country.to_string()));
+    }
+    e
+}
+
+/// Build argv for a native (this-Mac) job. Deliberately SMALL: which backend to use arrives through
+/// the child's environment (`WIFI_AUDIT_BACKEND`), the regulatory code arrives as
+/// `WIFI_AUDIT_COUNTRY`, and the station to deauth arrives on stdin - none of them are flags, so the
+/// GUI cannot drift into passing something wifi-audit no longer understands.
+/// What remains here is the per-job data:
+///   * `--chan 0` on a survey means "hop both bands", while an action locks the target's channel -
+///     swapping those gives a survey that sees nothing, or a deauth aimed at the wrong frequency.
+///   * `--auto 2` is deauth+handshake, `3` is crack; `--json` only ever on the survey, and never
+///     together with `--auto` (the caller parses one shape or the other).
+/// Empty optional values are OMITTED rather than passed as "", so wifi-audit's defaults apply.
+fn native_args(
+    action: Action,
+    bssid: &str,
+    chan: u32,
+    secs: i32,
+    out: &str,
+    wordlist: &str,
+) -> Vec<String> {
+    let mut a: Vec<String> = Vec::new();
+    if !action.executes_radio() {
+        // Nothing is safe to send: PMKID is unimplemented natively and remote crack is a guest
+        // concept. The panel refuses these before dispatch; this keeps a future caller from
+        // assembling an --auto the backend cannot honour.
+        return a;
+    }
+    if !out.is_empty() {
+        a.push("--out".to_string());
+        a.push(out.to_string());
+    }
+    a.push("--seconds".to_string());
+    a.push(secs.max(1).to_string());
+    match action {
+        Action::Scan => {
+            a.push("--chan".to_string());
+            a.push("0".to_string());
+            a.push("--json".to_string());
+        }
+        Action::DeauthCapture => {
+            a.push("--bssid".to_string());
+            a.push(bssid.to_string());
+            if chan > 0 {
+                a.push("--chan".to_string());
+                a.push(chan.to_string());
+            }
+            // the station is NOT here: it is piped on stdin by the caller
+            a.push("--auto".to_string());
+            a.push("2".to_string());
+        }
+        Action::CrackLocal => {
+            a.push("--bssid".to_string());
+            a.push(bssid.to_string());
+            if !wordlist.is_empty() {
+                a.push("--wordlist".to_string());
+                a.push(wordlist.to_string());
+            }
+            a.push("--auto".to_string());
+            a.push("3".to_string());
+        }
+        // PMKID and remote-crack are refused before we get here; guard anyway so a future caller
+        // cannot reach the radio with an argument list that was never meant to exist.
+        _ => {}
+    }
+    a
+}
+
 
 /// What the operator asked the panel to do.
 #[derive(Clone, Copy, PartialEq)]
@@ -49,6 +195,16 @@ enum Action {
     DeauthCapture,
     CrackLocal,
     CrackRemote,
+}
+
+impl Action {
+    /// Does the native backend implement this at all? Scan is passive radio, deauth+capture and
+    /// local crack are the verified path. PMKID has no confirmed RSNXE frame here (a wrong one fails
+    /// silently, which is worse than failing loudly) and remote crack reads the guest's capture
+    /// directory, so neither belongs on this Mac.
+    fn executes_radio(self) -> bool {
+        matches!(self, Action::Scan | Action::DeauthCapture | Action::CrackLocal)
+    }
 }
 
 // ---------------------------------------------------------------- view model
@@ -96,18 +252,38 @@ fn parse_aps(json: &str) -> Result<Vec<Ap>, String> {
 enum Msg {
     Line(String),
     Done(Result<(), String>),
-    Aps(Vec<Ap>),
+    Aps {
+        aps: Vec<Ap>,
+        survey_guest: Option<String>,
+    },
 }
 
 /// Run argv to completion, streaming combined stdout+stderr to tx, then send Done.
 /// Kept free of egui so it can be unit-reasoned and reused by every action.
-fn stream_run(tx: &Sender<Msg>, program: &str, args: &[&str], stdin_data: Option<&str>) -> Result<(), String> {
-    tx.send(Msg::Line(format!("$ {program} {}", args.join(" ")))).ok();
-    let mut child: Child = Command::new(program)
-        .args(args)
+/// `extra_env` exists because the native backend is configured through the environment rather than
+/// command-line flags; the settings it carries are echoed into the log so what actually ran is
+/// auditable from the transcript alone.
+fn stream_run(
+    tx: &Sender<Msg>,
+    program: &str,
+    args: &[&str],
+    stdin_data: Option<&str>,
+    extra_env: &[(&str, &str)],
+) -> Result<(), String> {
+    let mut shown = format!("$ {program} {}", args.join(" "));
+    for (k, v) in extra_env {
+        shown.push_str(&format!("  [{k}={v}]"));
+    }
+    tx.send(Msg::Line(shown)).ok();
+    let mut cmd = Command::new(program);
+    cmd.args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+    let mut child: Child = cmd
         .spawn()
         .map_err(|e| format!("spawn {program}: {e}"))?;
     if let Some(data) = stdin_data {
@@ -132,28 +308,53 @@ fn stream_run(tx: &Sender<Msg>, program: &str, args: &[&str], stdin_data: Option
 
 /// Like stream_run but also turns a `{"aps":...}` stdout line into Msg::Aps so the scan
 /// populates the target list. Progress lines are still shown in the log.
-fn stream_run_capture(tx: &Sender<Msg>, program: &str, args: &[&str], _stdin: Option<&str>) -> Result<(), String> {
-    tx.send(Msg::Line(format!("$ {program} {}", args.join(" ")))).ok();
-    let out = Command::new(program)
-        .args(args)
+fn stream_run_capture(
+    tx: &Sender<Msg>,
+    program: &str,
+    args: &[&str],
+    guest: &str,
+    extra_env: &[(&str, &str)],
+) -> Result<(), String> {
+    let mut shown = format!("$ {program} {}", args.join(" "));
+    for (k, v) in extra_env {
+        shown.push_str(&format!("  [{k}={v}]"));
+    }
+    tx.send(Msg::Line(shown)).ok();
+    let mut cmd = Command::new(program);
+    cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .map_err(|e| format!("spawn {program}: {e}"))?;
-    for line in String::from_utf8_lossy(&out.stdout).lines() {
-        if line.contains("\"aps\"") {
-            if let Ok(aps) = parse_aps(line) {
-                tx.send(Msg::Aps(aps)).ok();
-                continue;
-            }
-        }
-        tx.send(Msg::Line(line.to_string())).ok();
+        .stderr(Stdio::piped());
+    for (k, v) in extra_env {
+        cmd.env(k, v);
     }
-    for line in String::from_utf8_lossy(&out.stderr).lines() {
+    let out = cmd
+        .output()
+        .map_err(|error| format!("Could not start {program} for {guest}. {error}"))?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let mut survey = None;
+    for line in stdout.lines() {
+        if line.trim_start().starts_with('{') {
+            survey = Some(parse_aps(line));
+        } else {
+            tx.send(Msg::Line(line.to_string())).ok();
+        }
+    }
+    for line in stderr.lines() {
         tx.send(Msg::Line(format!("! {line}"))).ok();
     }
-    if out.status.success() { Ok(()) } else { Err(format!("exit {}", out.status.code().unwrap_or(-1))) }
+    if !out.status.success() {
+        let source = if out.status.code() == Some(255) { "SSH session" } else { "Survey command" };
+        let reported = stderr.trim().lines().rev().find(|line| !line.trim().is_empty())
+            .or_else(|| stdout.lines().rev().find(|line| !line.trim().is_empty() && !line.trim_start().starts_with('{')))
+            .unwrap_or("The process supplied no diagnostic message.");
+        return Err(format!("{source} on {guest} failed ({}). {}", out.status, reported.chars().take(500).collect::<String>()));
+    }
+    let aps = survey.ok_or_else(|| format!("{guest} finished the survey without returning a JSON result."))?
+        .map_err(|error| format!("Could not read the survey JSON from {guest}. {error}"))?;
+    tx.send(Msg::Aps { aps, survey_guest: Some(guest.to_owned()) }).ok();
+    Ok(())
 }
 
 /// Field 3 (0-based) of a 22000 line is the AP MAC, colon-free lowercase, for both WPA*01
@@ -204,13 +405,29 @@ fn crack_remote(tx: &Sender<Msg>, guest: &str, out: &str, rhost: &str, rhc: &str
         sh_quote(rhc), sh_quote(rwl)
     );
     let args = ["-o", "BatchMode=yes", rhost, rc.as_str()];
-    stream_run(tx, "ssh", &args, Some(&body)) // hashes go to ssh stdin -> cat > "$p"
+    stream_run(tx, "ssh", &args, Some(&body), &[]) // hashes go to ssh stdin -> cat > "$p"
 }
 
 // ---------------------------------------------------------------- app
 
 struct App {
+    #[cfg(target_os = "macos")]
+    usb_check: local_usb::Check,
+    audit_tools: Option<interface::AuditTools>,
+    view: interface::View,
+    survey_error: Option<String>,
+    session_started: std::time::Instant,
+    events: std::collections::VecDeque<(u64, String)>,
+    advanced_settings: bool,
     // config
+    // Radio backend. false = the Kali guest over SSH (the original path). true = this Mac, via the
+    // userspace mt76x2u driver: no VM, no root. Native cannot do PMKID (see wifi-audit native.rs),
+    // so the button is gated, not silently forwarded.
+    native: bool,
+    audit_local: String, // path to the wifi-audit binary on THIS machine
+    country: String,     // regulatory code for the native backend, e.g. PL
+    local_out: String,   // empty = let wifi-audit use its own default
+    local_wordlist: String,
     guest: String,
     audit_bin: String,
     out_dir: String,
@@ -222,6 +439,7 @@ struct App {
 
     // target selection
     aps: Vec<Ap>,
+    survey_guest: Option<String>,
     selected: Option<usize>,
     deauth_client: String, // MAC to unicast-deauth (picked from the target's client list)
 
@@ -237,6 +455,19 @@ impl Default for App {
     fn default() -> Self {
         let (tx, rx) = channel();
         App {
+            #[cfg(target_os = "macos")]
+            usb_check: local_usb::Check::default(),
+            audit_tools: None,
+            view: interface::View::Survey,
+            survey_error: None,
+            session_started: std::time::Instant::now(),
+            events: [(0, "Session opened".into())].into(),
+            advanced_settings: false,
+            native: native_available(),
+            audit_local: default_audit_local(),
+            country: "PL".into(),
+            local_out: String::new(),
+            local_wordlist: String::new(),
             guest: "kali@192.168.64.4".into(),
             audit_bin: "/home/kali/wifi-audit/target/release/wifi-audit".into(),
             out_dir: "/home/kali/captures".into(),
@@ -246,6 +477,7 @@ impl Default for App {
             wordlist: "/usr/share/wordlists/rockyou.txt".into(),
             seconds: 35,
             aps: Vec::new(),
+            survey_guest: None,
             selected: None,
             deauth_client: String::new(),
             busy: false,
@@ -258,6 +490,13 @@ impl Default for App {
 }
 
 impl App {
+    fn record_event(&mut self, title: impl Into<String>) {
+        if self.events.len() >= 200 {
+            self.events.pop_front();
+        }
+        self.events.push_back((self.session_started.elapsed().as_secs(), title.into()));
+    }
+
     fn push(&mut self, s: impl Into<String>) {
         self.log.push(s.into());
         if self.log.len() > 2000 {
@@ -274,14 +513,40 @@ impl App {
                 got = true;
                 match m {
                     Msg::Line(l) => self.push(l),
-                    Msg::Aps(aps) => {
+                    Msg::Aps { aps, survey_guest } => {
                         self.aps = aps;
+                        self.survey_guest = survey_guest;
                         self.selected = None;
+                        self.deauth_client.clear();
                         let n = self.aps.len();
                         self.push(format!("{n} networks"));
                     }
-                    Msg::Done(Ok(())) => { self.push("[done]"); self.busy = false; }
-                    Msg::Done(Err(e)) => { self.push(format!("[ERROR] {e}")); self.busy = false; }
+                    Msg::Done(Ok(())) => {
+                        if self.last_action == Some(Action::Scan) && self.survey_guest.is_none() {
+                            let reason = "The guest returned no readable survey data.";
+                            self.survey_error = Some(reason.into());
+                            self.record_event(reason);
+                            self.push(format!("[ERROR] {reason}"));
+                        } else {
+                            if self.last_action == Some(Action::Scan) {
+                                self.record_event(format!("Survey finished · {} networks", self.aps.len()));
+                            } else {
+                                self.record_event("Job finished");
+                            }
+                            self.push("[done]");
+                        }
+                        self.busy = false;
+                    }
+                    Msg::Done(Err(e)) => {
+                        if self.last_action == Some(Action::Scan) {
+                            self.survey_error = Some(e.clone());
+                            self.record_event(format!("Survey failed\n{e}"));
+                        } else {
+                            self.record_event("Job failed");
+                        }
+                        self.push(format!("[ERROR] {e}"));
+                        self.busy = false;
+                    }
                 }
             }
         }
@@ -289,6 +554,24 @@ impl App {
         if got {
             ctx.request_repaint();
         }
+    }
+
+    fn validate_deauth_client(&self) -> Result<(), &'static str> {
+        if !is_unicast_station(&self.deauth_client) {
+            return Err("Select a valid unicast client. Broadcast and multicast are blocked.");
+        }
+        if self.survey_guest.as_deref() != Some(self.guest.as_str()) {
+            return Err("A successful survey from the current Kali guest is required.");
+        }
+        let observed_on_target = self.selected.and_then(|i| self.aps.get(i)).is_some_and(|ap| {
+            ap.clients_macs
+                .iter()
+                .any(|mac| mac.eq_ignore_ascii_case(&self.deauth_client))
+        });
+        if !observed_on_target {
+            return Err("The selected client was not observed on this network in the survey.");
+        }
+        Ok(())
     }
 
     fn start(&mut self, action: Action) {
@@ -307,14 +590,77 @@ impl App {
             self.push("remote GPU host is empty - fill Remote host (user@ip)");
             return;
         }
-        // Deauth MUST be unicast to a chosen client: a blank input makes the tool take the
-        // broadcast path, which (a) drops the operator's own uplink and (b) over non-interactive
-        // SSH hits the "Type YES" prompt and aborts on EOF - exactly the silent no-op from before.
-        if action == Action::DeauthCapture && !valid_mac(&self.deauth_client) {
-            self.push("pick a client MAC to deauth (unicast) - broadcast is refused");
-            return;
+        if action == Action::DeauthCapture {
+            if let Err(error) = self.validate_deauth_client() {
+                self.push(format!("[ERROR] {error}"));
+                return;
+            }
+        }
+        if action == Action::Scan {
+            self.survey_error = None;
+            self.survey_guest = None;
+            self.deauth_client.clear();
         }
         let client = self.deauth_client.clone();
+
+        // ---- native backend: run wifi-audit on THIS machine, no ssh, no guest, no root.
+        if self.native {
+            if action == Action::Pmkid {
+                self.push("PMKID capture is not available on the native backend (the RSNXE frame is \
+                           unverified here and fails silently). Switch Radio backend to the Kali guest.");
+                self.record_event("PMKID refused (native)");
+                return;
+            }
+            if action == Action::CrackRemote {
+                self.push("remote crack reads the capture from the guest; switch Radio backend to the Kali guest.");
+                return;
+            }
+            let bin = self.audit_local.trim().to_string();
+            if bin.contains('/') && !PathBuf::from(&bin).is_file() {
+                self.push(format!("Could not find wifi-audit at {bin}. Set it in Settings > Advanced."));
+                return;
+            }
+            let cc = self.country.trim().to_uppercase();
+            if !cc.is_empty() && !valid_country(&cc) {
+                self.push(format!("Country \"{cc}\" must be two letters, e.g. PL."));
+                return;
+            }
+            let out = self.local_out.trim().to_string();
+            let wl = self.local_wordlist.trim().to_string();
+            if !valid_local_path(&out) || !valid_local_path(&wl) || !valid_local_path(&bin) {
+                self.push("A local path setting contains characters that cannot be used.");
+                return;
+            }
+            let chan = self
+                .selected
+                .and_then(|i| self.aps.get(i))
+                .map(|a| a.channel.max(0) as u32)
+                .unwrap_or(0);
+            let secs = self.seconds;
+            let tx = self.tx.clone().unwrap();
+            self.busy = true;
+            self.last_action = Some(action);
+            self.record_event(if action == Action::Scan { "Survey started (native)" } else { "Job started (native)" });
+            self.push(format!("--- {} · this Mac ---", describe(action)));
+
+            thread::spawn(move || {
+                // No per-backend flags: the child is told which radio to use through its environment,
+                // and the chosen station rides stdin - the same contract the guest path already uses.
+                let a = native_args(action, &bssid, chan, secs, &out, &wl);
+                let refs: Vec<&str> = a.iter().map(|s| s.as_str()).collect();
+                let owned_env = native_env(&cc);
+                let env: Vec<(&str, &str)> =
+                    owned_env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+                let r = match action {
+                    Action::Scan => stream_run_capture(&tx, &bin, &refs, "this Mac", &env),
+                    Action::DeauthCapture => stream_run(&tx, &bin, &refs, Some(&client), &env),
+                    Action::CrackLocal => stream_run(&tx, &bin, &refs, None, &env),
+                    _ => Err("this action is not available on the native backend".to_string()),
+                };
+                tx.send(Msg::Done(r)).ok();
+            });
+            return;
+        }
 
         let tx = self.tx.clone().unwrap();
         let guest = self.guest.clone();
@@ -328,6 +674,7 @@ impl App {
 
         self.busy = true;
         self.last_action = Some(action);
+        self.record_event(if action == Action::Scan { "Survey started" } else { "Job started" });
         self.push(format!("--- {} ---", describe(action)));
 
         thread::spawn(move || {
@@ -339,24 +686,24 @@ impl App {
                     let args = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=8", guest_s, remote.as_str()];
                     // the JSON is the last stdout line; capture it back out of the streamed log
                     // by re-running quietly is wasteful, so we parse from a dedicated capture.
-                    let r = stream_run_capture(&tx, "ssh", &args, None);
+                    let r = stream_run_capture(&tx, "ssh", &args, guest_s, &[]);
                     tx.send(Msg::Done(r)).ok();
                 }
                 Action::Pmkid => {
                     let remote = format!("sudo {bin} --bssid {bssid} --auto 1 --out {out}", out = sh_quote(&out));
                     let args = ["-o", "BatchMode=yes", guest_s, remote.as_str()];
-                    tx.send(Msg::Done(stream_run(&tx, "ssh", &args, None))).ok();
+                    tx.send(Msg::Done(stream_run(&tx, "ssh", &args, None, &[]))).ok();
                 }
                 Action::DeauthCapture => {
                     // feed the chosen client MAC -> action_deauth takes the UNICAST branch.
                     let remote = format!("sudo {bin} --bssid {bssid} --auto 2 --out {out}", out = sh_quote(&out));
                     let args = ["-o", "BatchMode=yes", guest_s, remote.as_str()];
-                    tx.send(Msg::Done(stream_run(&tx, "ssh", &args, Some(&client)))).ok();
+                    tx.send(Msg::Done(stream_run(&tx, "ssh", &args, Some(&client), &[]))).ok();
                 }
                 Action::CrackLocal => {
                     let remote = format!("sudo {bin} --bssid {bssid} --auto 3 --wordlist {wl} --out {out}", wl = sh_quote(&wl), out = sh_quote(&out));
                     let args = ["-o", "BatchMode=yes", guest_s, remote.as_str()];
-                    tx.send(Msg::Done(stream_run(&tx, "ssh", &args, None))).ok();
+                    tx.send(Msg::Done(stream_run(&tx, "ssh", &args, None, &[]))).ok();
                 }
                 Action::CrackRemote => {
                     tx.send(Msg::Done(crack_remote(&tx, &guest, &out, &rhost, &rhc, &rwl, &bssid))).ok();
@@ -376,114 +723,66 @@ fn describe(a: Action) -> &'static str {
     }
 }
 
-impl eframe::App for App {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.drain(ctx);
-        let mut pick = self.selected;
-        let busy = self.busy;
-
-        egui::CentralPanel::default().show(ctx, |ui| {
-            ui.with_layout(egui::Layout::top_down(egui::Align::Center), |ui| {
-                ui.add_space(10.0);
-                ui.heading("WiFi audit");
-
-                // ---- one connection line + the primary action ----
-                ui.horizontal(|ui| {
-                    ui.label("kali guest");
-                    ui.add(egui::TextEdit::singleline(&mut self.guest).desired_width(200.0));
-                    if ui.add_sized([120.0, 30.0], egui::Button::new("Scan")).clicked() { self.start(Action::Scan); }
-                    if busy { ui.spinner(); }
-                });
-
-                ui.add_space(8.0);
-
-                // ---- target list (only when there is something to show) ----
-                if !self.aps.is_empty() {
-                    egui::ScrollArea::vertical().max_height(220.0).auto_shrink([false; 2]).show(ui, |ui| {
-                        for (i, a) in self.aps.iter().enumerate() {
-                            let sig = a.signal.map(|s| s.to_string()).unwrap_or_else(|| "?".into());
-                            let wpa3 = if a.raw_akm.contains("SAE") { "  ⚠ WPA3" } else { "" };
-                            let label = format!("{:<20}  ch{:<2} {:>4} dBm  {}  {} stn{}",
-                                a.essid, a.channel, sig, a.privacy, a.clients, wpa3);
-                            if ui.selectable_label(pick == Some(i), label).clicked() { pick = Some(i); }
-                        }
-                    });
-                } else {
-                    ui.label(egui::RichText::new("Scan to load nearby networks.").weak());
-                }
-
-                // ---- pick WHICH client to unicast-deauth (broadcast is refused by design) ----
-                if let Some(i) = pick {
-                    let macs = self.aps.get(i).map(|a| a.clients_macs.clone()).unwrap_or_default();
-                    if macs.is_empty() {
-                        ui.label(egui::RichText::new(
-                            "no clients seen for this AP yet - use PMKID (needs no client), or rescan after traffic")
-                            .weak());
-                    } else {
-                        ui.label("deauth client:");
-                        let mut newcl = self.deauth_client.clone();
-                        ui.horizontal_wrapped(|ui| {
-                            for m in &macs {
-                                if ui.selectable_label(newcl == *m, m).clicked() { newcl = m.clone(); }
-                            }
-                        });
-                        self.deauth_client = newcl;
-                    }
-                }
-
-                ui.add_space(10.0);
-
-                // ---- attack actions for the selected target ----
-                ui.add_enabled_ui(!busy, |ui| {
-                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                        if ui.add_sized([110.0, 30.0], egui::Button::new("PMKID")).clicked() { self.start(Action::Pmkid); }
-                        if ui.add_sized([150.0, 30.0], egui::Button::new("Deauth + capture")).clicked() { self.start(Action::DeauthCapture); }
-                        if ui.add_sized([110.0, 30.0], egui::Button::new("Crack")).clicked() { self.start(Action::CrackLocal); }
-                    });
-                });
-
-                ui.add_space(10.0);
-
-                // ---- everything else is collapsed by default: clean by omission ----
-                ui.collapsing("Settings", |ui| {
-                    ui.label(format!("{} networks loaded", self.aps.len()));
-                    ui.horizontal(|ui| { ui.label("seconds"); ui.add(egui::DragValue::new(&mut self.seconds).range(10..=180)); });
-                    ui.horizontal(|ui| { ui.label("wordlist (guest)"); ui.text_edit_singleline(&mut self.wordlist); });
-                    ui.collapsing("advanced", |ui| {
-                        ui.horizontal(|ui| { ui.label("audit"); ui.text_edit_singleline(&mut self.audit_bin); });
-                        ui.horizontal(|ui| { ui.label("out dir"); ui.text_edit_singleline(&mut self.out_dir); });
-                    });
-                    ui.collapsing("remote GPU (for Crack on a faster box)", |ui| {
-                        ui.horizontal(|ui| { ui.label("host"); ui.text_edit_singleline(&mut self.remote_host); });
-                        ui.horizontal(|ui| { ui.label("hashcat"); ui.text_edit_singleline(&mut self.remote_hashcat_bin); });
-                        ui.horizontal(|ui| { ui.label("wordlist"); ui.text_edit_singleline(&mut self.remote_wordlist); });
-                        if ui.add_enabled_ui(!busy, |ui| ui.button("Crack on remote GPU")).inner.clicked() { self.start(Action::CrackRemote); }
-                    });
-                });
-
-                ui.collapsing(format!("Log ({})", self.log.len()), |ui| {
-                    egui::ScrollArea::vertical().stick_to_bottom(true).max_height(220.0).auto_shrink([false; 2]).show(ui, |ui| {
-                        for l in &self.log { ui.label(l); }
-                    });
-                });
-            });
-        });
-        if self.selected != pick { self.deauth_client.clear(); } // a client belongs to one AP
-        self.selected = pick;
-    }
-}
-
 fn main() -> eframe::Result {
     let opts = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([1000.0, 640.0]),
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([1240.0, 720.0])
+            .with_min_inner_size([600.0, 440.0]),
         ..Default::default()
     };
-    eframe::run_native("wifi-gui", opts, Box::new(|_cc| Ok(Box::new(App::default()))))
+    eframe::run_native(
+        "Wi-Fi Audit",
+        opts,
+        Box::new(|cc| {
+            interface::configure(&cc.egui_ctx);
+            Ok(Box::new(App::default()))
+        }),
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Read a flag's value out of a built argv. Lives here, not at module scope: it is only ever
+    /// used by tests, and at module scope it warns as dead code in the release build.
+    fn flag_val<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
+        args.iter()
+            .position(|a| a == flag)
+            .and_then(|i| args.get(i + 1))
+            .map(|s| s.as_str())
+    }
+
+    #[test]
+    fn survey_failures_identify_the_stage_host_and_reported_cause() {
+        let (tx, _) = channel();
+        for (script, stage, reason) in [
+            ("echo 'Connection timed out' >&2; exit 255", "SSH session", "Connection timed out"),
+            ("echo 'adapter missing' >&2; exit 1", "Survey command", "adapter missing"),
+            ("echo '{broken}'", "survey JSON", "line 1"),
+            ("true", "without returning", "JSON result"),
+        ] {
+            let error = stream_run_capture(&tx, "sh", &["-c", script], "test-guest", &[]).unwrap_err();
+            for expected in [stage, reason, "test-guest"] {
+                assert!(error.contains(expected), "{error}");
+            }
+        }
+    }
+
+    #[test]
+    fn empty_survey_and_missing_survey_have_distinct_outcomes() {
+        for received_results in [true, false] {
+            let mut app = App { busy: true, last_action: Some(Action::Scan), ..App::default() };
+            let tx = app.tx.as_ref().unwrap();
+            if received_results {
+                tx.send(Msg::Aps { aps: Vec::new(), survey_guest: Some(app.guest.clone()) }).unwrap();
+            }
+            tx.send(Msg::Done(Ok(()))).unwrap();
+            app.drain(&egui::Context::default());
+            assert_eq!(app.survey_error.is_some(), !received_results);
+            assert!(!app.busy);
+        }
+    }
 
     #[test]
     fn mac_validation_gates_shell_bounded_values() {
@@ -491,6 +790,56 @@ mod tests {
         assert!(valid_mac("0200 5e1000a1".replace(' ', "").as_str()));
         assert!(!valid_mac("02:00:5E:10:00"));          // short
         assert!(!valid_mac("'; rm -rf /; '"));          // injection attempt
+    }
+
+    #[test]
+    fn unicast_station_validation_rejects_group_and_invalid_addresses() {
+        assert!(is_unicast_station("02:00:00:00:00:01"));
+        for address in [
+            "ff:ff:ff:ff:ff:ff",
+            "01:00:5e:00:00:01",
+            "33:33:00:00:00:01",
+            "00:00:00:00:00:00",
+            "02-00-00-00-00-01",
+            "02:00:00:00:00:gg",
+            "",
+        ] {
+            assert!(!is_unicast_station(address), "accepted {address:?}");
+        }
+    }
+
+    #[test]
+    fn deauth_requires_client_on_selected_network_and_matching_survey_guest() {
+        let aps = parse_aps(
+            r#"{"aps":[
+                {"bssid":"02:00:00:00:00:01","clients_macs":["02:00:00:00:00:ab","ff:ff:ff:ff:ff:ff"]},
+                {"bssid":"02:00:00:00:00:02","clients_macs":["02:00:00:00:00:cd"]}
+            ]}"#,
+        )
+        .unwrap();
+        let mut app = App {
+            aps,
+            selected: Some(0),
+            deauth_client: "02:00:00:00:00:AB".into(),
+            guest: "survey-host".into(),
+            survey_guest: Some("survey-host".into()),
+            ..App::default()
+        };
+        assert!(app.validate_deauth_client().is_ok());
+
+        app.selected = Some(1);
+        assert!(app.validate_deauth_client().is_err());
+
+        app.selected = Some(0);
+        app.guest = "other-host".into();
+        assert!(app.validate_deauth_client().is_err());
+        app.guest = "survey-host".into();
+        app.survey_guest = None;
+        assert!(app.validate_deauth_client().is_err());
+
+        app.survey_guest = Some("survey-host".into());
+        app.deauth_client = "ff:ff:ff:ff:ff:ff".into();
+        assert!(app.validate_deauth_client().is_err());
     }
 
     #[test]
@@ -527,5 +876,89 @@ mod tests {
         // absent signal -> None, not 0
         let j2 = r#"{"aps":[{"bssid":"aa:bb:cc:dd:ee:ff","channel":6,"privacy":"WPA2","raw_akm":"PSK","signal":null,"essid":"x","clients":0}]}"#;
         assert_eq!(parse_aps(j2).unwrap()[0].signal, None);
+    }
+
+    #[test]
+    fn native_survey_hops_bands_and_never_triggers_an_action() {
+        let a = native_args(Action::Scan, "", 1, 45, "", "");
+        // a survey must scan the whole room: --chan 0 = hop, not the target's channel
+        assert_eq!(flag_val(&a, "--chan"), Some("0"), "{a:?}");
+        assert_eq!(flag_val(&a, "--seconds"), Some("45"));
+        assert!(a.iter().any(|s| s == "--json"), "{a:?}");
+        assert!(!a.iter().any(|s| s == "--auto"), "a survey must not transmit anything: {a:?}");
+    }
+
+    #[test]
+    fn native_deauth_locks_the_target_channel_and_leaves_the_station_for_stdin() {
+        let a = native_args(Action::DeauthCapture, "02:00:5e:10:00:a1", 1, 35, "/Users/x/captures", "");
+        assert_eq!(flag_val(&a, "--bssid"), Some("02:00:5e:10:00:a1"));
+        assert_eq!(flag_val(&a, "--chan"), Some("1"), "an action locks the target channel");
+        assert_eq!(flag_val(&a, "--auto"), Some("2"));
+        assert_eq!(flag_val(&a, "--out"), Some("/Users/x/captures"));
+        // the picked station arrives on stdin, the same way it always has for the guest path
+        assert!(!a.iter().any(|s| s == "--client"), "no such flag any more: {a:?}");
+        assert!(!a.iter().any(|s| s == "--json"), "an action must not be parsed as a survey");
+    }
+
+    #[test]
+    fn native_argv_carries_no_backend_or_country_flag() {
+        // backend and country travel through the child's environment; if they ever appear in argv
+        // again there are two ways to say one thing, which is what this removed
+        for act in [Action::Scan, Action::DeauthCapture, Action::CrackLocal] {
+            let a = native_args(act, "aa:bb:cc:dd:ee:ff", 1, 30, "/tmp/o", "/tmp/w.txt");
+            for banned in ["--backend", "--country", "--client"] {
+                assert!(!a.iter().any(|s| s == banned), "{banned} must not be argv: {a:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn native_backend_selection_is_passed_as_environment_not_argv() {
+        // These names are the whole contract between the two programs - a rename on either side is
+        // silent, so they are pinned here as well as in wifi-audit's help text.
+        let e = native_env("PL");
+        assert_eq!(e[0], ("WIFI_AUDIT_BACKEND".to_string(), "native".to_string()));
+        assert_eq!(
+            e[1],
+            ("WIFI_AUDIT_COUNTRY".to_string(), "PL".to_string())
+        );
+        // empty country means "do not pass -C at all", which is NOT the same as passing ""
+        let e2 = native_env("");
+        assert_eq!(e2.len(), 1, "{e2:?}");
+        assert_eq!(e2[0].0, "WIFI_AUDIT_BACKEND");
+    }
+
+    #[test]
+    fn native_argv_is_execv_not_shell_and_omits_empty_optionals() {
+        let a = native_args(Action::CrackLocal, "aa:bb:cc:dd:ee:ff", 0, 30, "", "");
+        // the guest path wraps values in single quotes for a remote shell; this one has no shell, so
+        // quoting would be passed THROUGH as literal quote characters inside a filename
+        assert!(!a.iter().any(|s| s.starts_with('\'')), "shell quoting leaked into argv: {a:?}");
+        assert_eq!(flag_val(&a, "--auto"), Some("3"));
+        assert_eq!(flag_val(&a, "--bssid"), Some("aa:bb:cc:dd:ee:ff"));
+        // unknown channel -> omitted, so the backend's own default applies instead of "0"
+        assert!(!a.iter().any(|s| s == "--chan"), "{a:?}");
+        for f in ["--out", "--wordlist"] {
+            assert!(!a.iter().any(|s| s == f), "{f} should be omitted when empty: {a:?}");
+        }
+        assert!(!a.iter().any(|s| s.is_empty()), "no empty argv entries: {a:?}");
+    }
+
+    #[test]
+    fn refused_actions_produce_no_radio_arguments() {
+        // PMKID and remote crack are gated before dispatch; the builder must not be able to
+        // assemble an --auto the backend cannot honour.
+        for act in [Action::Pmkid, Action::CrackRemote] {
+            let a = native_args(act, "aa:bb:cc:dd:ee:ff", 1, 20, "/tmp/o", "/tmp/w.txt");
+            assert!(a.is_empty(), "refused action must build nothing: {a:?}");
+        }
+    }
+
+    #[test]
+    fn seconds_is_never_zero_or_negative_for_the_radio() {
+        let a = native_args(Action::Scan, "", 0, 0, "", "");
+        assert_eq!(flag_val(&a, "--seconds"), Some("1"), "zero would mean no survey window");
+        let b = native_args(Action::Scan, "", 0, -5, "", "");
+        assert_eq!(flag_val(&b, "--seconds"), Some("1"));
     }
 }

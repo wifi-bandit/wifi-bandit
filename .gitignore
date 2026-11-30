@@ -7,6 +7,11 @@ iso/
 # captures contain PMKIDs / EAPOL frames = crackable offline forever
 captures/*
 !captures/.gitkeep
+captures-native/*
+!captures-native/.gitkeep
+
+# kismet logs hold the same frames + device history
+*.kismet
 *.pcap
 *.pcapng
 *.cap
