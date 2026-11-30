@@ -561,6 +561,38 @@ pub fn write_secure(path: &Path, bytes: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
+/// Where captures go when the operator did not say. macOS keeps per-application data under
+/// `~/Library/Application Support/<app>`; putting them in `~/captures` scatters a security tool's
+/// most sensitive output into the home directory, where the user neither expects nor looks for it.
+///
+/// The directory is created (0700) by `ensure_out` before anything is written to it. It did not used
+/// to be, and the failure that produced was reported as `refusing --out: '…' is not a directory`:
+/// accurate about the filesystem, useless as an instruction.
+pub fn default_out() -> PathBuf {
+    let home = PathBuf::from(env::var("HOME").unwrap_or_else(|_| ".".into()));
+    if env::consts::OS == "macos" {
+        home.join("Library")
+            .join("Application Support")
+            .join("Wi-Fi Audit")
+            .join("Captures")
+    } else {
+        home.join("captures")
+    }
+}
+
+/// Create the output directory if it is not there yet, and make sure the mode is what we promised.
+/// A failure here is not fatal on its own: the directory may already exist and be unwritable, which
+/// `check_outdir` and the first write will report with more detail than this can.
+pub fn ensure_out(dir: &Path) -> Result<(), String> {
+    DirBuilder::new().recursive(true).mode(0o700).create(dir)
+        .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    // create() does not apply the mode to directories it had to create when they already existed, and
+    // umask applies to the ones it did create, so set it explicitly. The captures in here become
+    // crackable digests; group- or world-readable is not acceptable.
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+        .map_err(|e| format!("cannot set 0700 on {}: {e}", dir.display()))
+}
+
 /// Is this directory safe for root to write credential material into?
 /// The pre-plant race this protects against needs write access to some component,
 /// so trust is decided by who can write, not by whether symlinks exist (/var is a
@@ -864,7 +896,7 @@ fn parse_args() -> Result<Cfg, String> {
         }
     }
     if c.out.as_os_str().is_empty() {
-        c.out = PathBuf::from(env::var("HOME").unwrap_or_else(|_| ".".into())).join("captures");
+        c.out = default_out();
     }
     // Country comes from the environment, not argv. A typo here is refused loudly and then dropped
     // rather than passed through: a garbage code to uwifi can silently restrict which channels the
@@ -1256,6 +1288,14 @@ fn main() {
         eprintln!("the native backend is macOS-only (uwifi over libusb); use the guest path here");
         std::process::exit(2);
     }
+    // Create the capture directory BEFORE either backend runs. It used to happen only on the Linux
+    // path, below the native dispatch, so the rootless path refused its own default with
+    // "refusing --out: '…' is not a directory" and the GUI's first survey could not even start.
+    if let Err(e) = ensure_out(&cfg.out) {
+        eprintln!("refusing --out: {e}");
+        eprintln!("  the default is {}; pass --out DIR to choose another", default_out().display());
+        std::process::exit(1);
+    }
     if want_native {
         std::process::exit(native::run(&cfg));
     }
@@ -1264,10 +1304,9 @@ fn main() {
     for t in ["airodump-ng", "aireplay-ng", "hcxdumptool", "hcxpcapngtool"] {
         if !which(t) { eprintln!("missing: {t}  (apt install aircrack-ng hcxdumptool hcxtools)"); std::process::exit(1); }
     }
-    let _ = DirBuilder::new().mode(0o700).create(&cfg.out);
     let outdir = match check_outdir(&cfg.out) {
         Ok(d) => d,
-        Err(e) => { eprintln!("refusing --out: {e}"); std::process::exit(1); }
+        Err(e) => { eprintln!("refusing --out: {e}"); eprintln!("  try the default: {}", default_out().display()); std::process::exit(1); }
     };
     let mut cfg = cfg;
     cfg.out = outdir;
