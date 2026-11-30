@@ -27,6 +27,8 @@
 
 use eframe::egui;
 use std::io::Write;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::thread;
@@ -98,8 +100,43 @@ fn default_audit_local() -> String {
     "wifi-audit".to_string()
 }
 
-/// Validate the two free-text fields the native path forwards to a non-shell execve. Neither goes
-/// through a shell here, but both end up as argv of a privileged-ish radio tool, so keep them to a
+/// Where captures go. macOS keeps per-application data under `~/Library/Application Support/<app>`,
+/// and this tool's output is the most sensitive file the app owns: a `.22000` is a crackable digest.
+/// It used to be an empty field, which pushed the first run onto whatever the CLI default was and
+/// made a typed `/tmp` path look like a bug in the app when the tool correctly refused a
+/// world-writable directory. Now the app picks the standard place and creates it.
+fn default_captures_dir() -> String {
+    let home = PathBuf::from(env::var("HOME").unwrap_or_else(|_| ".".into()));
+    if cfg!(target_os = "macos") {
+        home.join("Library")
+            .join("Application Support")
+            .join("Wi-Fi Audit")
+            .join("Captures")
+    } else {
+        home.join("captures")
+    }
+    .display()
+    .to_string()
+}
+
+/// Create a directory for captures and force it private. `create_dir_all` applies the mode only to
+/// the components it creates and masks it with umask, so the mode is set again after the fact.
+fn ensure_private_dir(p: &str) -> Result<(), String> {
+    let path = PathBuf::from(p);
+    std::fs::create_dir_all(&path).map_err(|e| format!("cannot create {}: {e}", path.display()))?;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))
+        .map_err(|e| format!("cannot set 0700 on {}: {e}", path.display()))
+}
+
+/// Which of the two local paths a native folder/file picker is answering for. Carried with the
+/// result because the picker runs on its own thread and the user may have moved on.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Pick {
+    OutDir,
+    Wordlist,
+}
+
+/// Validate the two free-text fields the native path forwards to a non-shell execve. Neither goes/// through a shell here, but both end up as argv of a privileged-ish radio tool, so keep them to a
 /// strict shape rather than trusting the settings field.
 fn valid_country(s: &str) -> bool {
     s.len() == 2 && s.chars().all(|c| c.is_ascii_alphabetic())
@@ -199,7 +236,7 @@ fn native_args(
 
 
 /// What the operator asked the panel to do.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 enum Action {
     Scan,
     Pmkid,
@@ -220,10 +257,12 @@ impl Action {
 
 // ---------------------------------------------------------------- view model
 
+#[derive(Clone)]
 struct Ap {
     bssid: String,
     essid: String,
     privacy: String,
+    akm: String,
     raw_akm: String,
     channel: i64,
     signal: Option<i64>,
@@ -248,6 +287,10 @@ fn parse_aps(json: &str) -> Result<Vec<Ap>, String> {
             bssid: g("bssid"),
             essid: g("essid"),
             privacy: g("privacy"),
+            // `akm` is the decoded suite list ("PSK", "PSK/SAE"); `raw_akm` is what tshark printed
+            // when the decode failed, which for a real survey row is a decimal like 1027074. Showing
+            // the raw value on screen puts a number where the operator needs a word.
+            akm: g("akm"),
             raw_akm: g("raw_akm"),
             channel: a.get("channel").and_then(|x| x.as_i64()).unwrap_or(0),
             signal: sig,
@@ -256,6 +299,104 @@ fn parse_aps(json: &str) -> Result<Vec<Ap>, String> {
         });
     }
     Ok(out)
+}
+
+/// One SSID as the operator thinks of it: a network, not a radio. On a mesh one SSID is broadcast by
+/// several nodes on several channels - this WLAN showed nine BSSIDs for three SSIDs - and listing
+/// them as nine networks makes the operator choose between things that are the same network.
+/// The nodes stay addressable: a deauth needs one BSSID and one channel, so the group keeps them.
+#[derive(Clone, Debug, Default)]
+struct Group {
+    essid: String,
+    nodes: Vec<usize>, // indices into App::aps
+}
+
+impl Group {
+    fn name(&self) -> &str {
+        if self.essid.is_empty() {
+            "Hidden network"
+        } else {
+            &self.essid
+        }
+    }
+}
+
+/// Group the survey by SSID, strongest node first. Hidden networks (empty SSID) are NOT merged into
+/// one group: two cloaked BSSIDs may be unrelated, and merging them would let a deauth aimed at "the
+/// hidden network" hit a neighbour's. Each becomes its own group named by its BSSID.
+fn groups_of(aps: &[Ap]) -> Vec<Group> {
+    let mut out: Vec<Group> = Vec::new();
+    for (i, ap) in aps.iter().enumerate() {
+        let key = if ap.essid.is_empty() {
+            format!("hidden:{}", ap.bssid)
+        } else {
+            ap.essid.clone()
+        };
+        match out.iter_mut().find(|g| g.essid == key) {
+            Some(g) => g.nodes.push(i),
+            None => out.push(Group { essid: key, nodes: vec![i] }),
+        }
+    }
+    let best = |g: &Group| -> i64 {
+        g.nodes
+            .iter()
+            .filter_map(|i| aps.get(*i).and_then(|a| a.signal))
+            .max()
+            .unwrap_or(i64::MIN)
+    };
+    out.sort_by(|a, b| best(b).cmp(&best(a)));
+    out
+}
+
+/// One queued unit of work. Batches are sequences of these, run one at a time because the radio has
+/// exactly one owner and one channel at a time.
+#[derive(Clone, Debug)]
+struct Job {
+    action: Action,
+    bssid: String,
+    chan: u32,
+    client: String,
+    label: String,
+}
+
+/// The passive batch: one listen per access point, in survey order. Nothing here transmits, so the
+/// whole list is fair game - neighbours included, as listeners.
+fn harvest_jobs(aps: &[Ap]) -> Vec<Job> {
+    aps.iter()
+        .map(|a| Job {
+            action: Action::Pmkid,
+            bssid: a.bssid.clone(),
+            chan: a.channel.max(0) as u32,
+            client: String::new(),
+            label: format!("harvest {} · ch {} · {}", a.bssid, a.channel, a.essid),
+        })
+        .collect()
+}
+
+/// The transmitting batch, and the reason the ownership marks exist. A queued deauth over every BSS
+/// the survey found would attack neighbouring access points, so only BSSIDs the operator marked are
+/// eligible - and a station is required, because a deauth with no address is a broadcast that drops
+/// the whole band including this Mac.
+fn deauth_jobs(aps: &[Ap], owned: &[String]) -> Vec<Job> {
+    aps.iter()
+        .filter(|a| owned.contains(&a.bssid))
+        .filter(|a| !a.clients_macs.is_empty())
+        .map(|a| Job {
+            action: Action::DeauthCapture,
+            bssid: a.bssid.clone(),
+            chan: a.channel.max(0) as u32,
+            client: a.clients_macs.first().cloned().unwrap_or_default(),
+            label: format!("deauth {} · ch {} · {}", a.bssid, a.channel, a.essid),
+        })
+        .collect()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum JobState {
+    Pending,
+    Running,
+    Done,
+    Failed,
 }
 
 // ---------------------------------------------------------------- async worker
@@ -267,6 +408,37 @@ enum Msg {
         aps: Vec<Ap>,
         survey_guest: Option<String>,
     },
+    /// A path the operator chose in the native folder/file panel, tagged with the field it belongs
+    /// to. Cancel is not a message: the panel simply stays as it was.
+    Picked(Pick, String),
+}
+
+/// Ask macOS for a folder or file through the standard panel, on the calling thread. Returns None
+/// when the operator cancels (osascript exits 128) or when the helper is missing.
+///
+/// `osascript` is used rather than a dialog crate because it is the real system panel - it shows
+/// favourites, can navigate to `~/Library`, and obeys the sandbox - and it adds no dependency to an
+/// app whose only job is to drive a CLI. The value it prints is a path, nothing else.
+fn osascript_pick(folder: bool) -> Option<String> {
+    let verb = if folder { "choose folder" } else { "choose file" };
+    let prompt = if folder {
+        "Choose where captures are written"
+    } else {
+        "Choose a wordlist"
+    };
+    let out = Command::new("osascript")
+        .arg("-e")
+        .arg(format!("POSIX path of ({verb} with prompt \"{prompt}\")"))
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    // POSIX paths from AppleScript end with a slash on folders; the tool treats the string as a path
+    // either way, but a trailing slash in a settings field looks like a mistake to the operator.
+    Some(s.trim_end_matches('/').to_string())
 }
 
 /// Run argv to completion, streaming combined stdout+stderr to tx, then send Done.
@@ -437,7 +609,7 @@ struct App {
     native: bool,
     audit_local: String, // path to the wifi-audit binary on THIS machine
     country: String,     // regulatory code for the native backend, e.g. PL
-    local_out: String,   // empty = let wifi-audit use its own default
+    local_out: String,   // defaults to the standard macOS location; see default_captures_dir
     local_wordlist: String,
     guest: String,
     audit_bin: String,
@@ -452,7 +624,24 @@ struct App {
     aps: Vec<Ap>,
     survey_guest: Option<String>,
     selected: Option<usize>,
+    sel_group: Option<usize>,
+    sel_node: Option<usize>,
     deauth_client: String, // MAC to unicast-deauth (picked from the target's client list)
+    /// BSSIDs the operator has marked as his own. Nothing that transmits at a network is allowed to
+    /// act on a BSSID outside this set: the survey sees neighbours' access points too, and "deauth
+    /// them all" over those is an attack on somebody else's house.
+    owned: Vec<String>,
+
+    // live survey and batch queue
+    live: bool,
+    /// The batch in flight: each job with the state it reached. Sequential because the radio has one
+    /// owner and tunes one channel at a time - "all of them" cannot be parallel.
+    queue: Vec<(Job, JobState)>,
+    qcur: usize,
+    confirm_batch: Option<Vec<Job>>,
+    passes: u32,
+    /// The job start() should run instead of the row under the cursor. Set by the queue.
+    pending: Option<Job>,
 
     // job control
     busy: bool,
@@ -465,7 +654,7 @@ struct App {
 impl Default for App {
     fn default() -> Self {
         let (tx, rx) = channel();
-        App {
+        let mut app = App {
             #[cfg(target_os = "macos")]
             usb_check: local_usb::Check::default(),
             audit_tools: None,
@@ -477,7 +666,7 @@ impl Default for App {
             native: native_available(),
             audit_local: default_audit_local(),
             country: "PL".into(),
-            local_out: String::new(),
+            local_out: default_captures_dir(),
             local_wordlist: String::new(),
             guest: "kali@192.168.64.4".into(),
             audit_bin: "/home/kali/wifi-audit/target/release/wifi-audit".into(),
@@ -490,13 +679,41 @@ impl Default for App {
             aps: Vec::new(),
             survey_guest: None,
             selected: None,
+            sel_group: None,
+            sel_node: None,
             deauth_client: String::new(),
+            owned: Vec::new(),
+            live: false,
+            queue: Vec::new(),
+            qcur: 0,
+            confirm_batch: None,
+            passes: 0,
+            pending: None,
             busy: false,
             last_action: None,
             rx: Some(rx),
             tx: Some(tx),
-            log: vec!["wifi-gui ready. The card must be attached to the Kali VM first.".into()],
+            log: vec![if native_available() {
+                "wifi-gui ready. Radio: this Mac (userspace mt76x2u) - no VM, no root.".into()
+            } else {
+                "wifi-gui ready. The card must be attached to the Kali VM first.".into()
+            }],
+        };
+        // The capture directory is created here rather than at first use, so a failure to make it
+        // (a read-only home, an existing file in the way) is reported once, in plain sight, instead
+        // of arriving as a radio job that died before it touched the air.
+        let note = if app.native {
+            match ensure_private_dir(&app.local_out) {
+                Ok(()) => format!("Captures: {}", app.local_out),
+                Err(e) => format!("warning: {e} - set another output directory in Settings"),
+            }
+        } else {
+            String::new()
+        };
+        if !note.is_empty() {
+            app.log.push(note);
         }
+        app
     }
 }
 
@@ -506,6 +723,77 @@ impl App {
             self.events.pop_front();
         }
         self.events.push_back((self.session_started.elapsed().as_secs(), title.into()));
+    }
+
+    /// Queue a batch and start its first job. Sequential on purpose: one radio, one channel, one
+    /// owner - "them all" is a list of jobs, not a set of processes.
+    fn enqueue(&mut self, jobs: Vec<Job>) {
+        if jobs.is_empty() {
+            self.push("nothing to queue");
+            return;
+        }
+        self.push(format!("batch queued: {} jobs, one at a time", jobs.len()));
+        self.record_event(format!("Batch started · {} jobs", jobs.len()));
+        self.queue = jobs.into_iter().map(|j| (j, JobState::Pending)).collect();
+        self.qcur = 0;
+        self.start_next();
+    }
+
+    /// Launch the queued job at the cursor, if the radio is free.
+    fn start_next(&mut self) {
+        if self.busy {
+            return;
+        }
+        if let Some(slot) = self.queue.get_mut(self.qcur) {
+            slot.1 = JobState::Running;
+            let (job, n) = (slot.0.clone(), self.qcur + 1);
+            self.push(format!("job {n} of {}: {}", self.queue.len(), job.label));
+            self.pending = Some(job.clone());
+            self.start(job.action);
+        }
+    }
+
+    /// Record how a job ended, then continue the batch or resume the live survey.
+    fn finish_job(&mut self, ok: bool) {
+        if self.qcur < self.queue.len() {
+            let label = self.queue.get(self.qcur).map(|(j, _)| j.label.clone());
+            if let Some(slot) = self.queue.get_mut(self.qcur) {
+                slot.1 = if ok { JobState::Done } else { JobState::Failed };
+            }
+            if let Some(l) = label {
+                self.record_event(format!("{l} · {}", if ok { "done" } else { "failed" }));
+            }
+            self.qcur += 1;
+            if self.qcur < self.queue.len() {
+                self.start_next();
+                return;
+            }
+            let done = self.queue.iter().filter(|(_, s)| *s == JobState::Done).count();
+            let failed = self.queue.iter().filter(|(_, s)| *s == JobState::Failed).count();
+            self.push(format!("batch finished: {done} done, {failed} failed"));
+            self.record_event(format!("Batch finished · {done} done, {failed} failed"));
+            self.queue.clear();
+            self.qcur = 0;
+        }
+        // A live survey re-runs itself. Each pass is a fresh capture window with the firmware loaded
+        // again, so there is a gap of a couple of seconds between them - visible as the pass counter,
+        // not hidden.
+        if self.live && self.last_action == Some(Action::Scan) && ok {
+            self.passes += 1;
+            self.start(Action::Scan);
+        }
+    }
+
+    /// Open the system panel for one of the two local paths. On its own thread: the panel is modal
+    fn pick(&mut self, which: Pick) {
+        let folder = which == Pick::OutDir;
+        if let Some(tx) = self.tx.clone() {
+            thread::spawn(move || {
+                if let Some(p) = osascript_pick(folder) {
+                    tx.send(Msg::Picked(which, p)).ok();
+                }
+            });
+        }
     }
 
     fn push(&mut self, s: impl Into<String>) {
@@ -525,12 +813,53 @@ impl App {
                 match m {
                     Msg::Line(l) => self.push(l),
                     Msg::Aps { aps, survey_guest } => {
+                        // A live pass REPLACES the list. A BSS that stopped being heard is a fact the
+                        // operator needs, so it is not kept alive by merging. The selection is
+                        // re-found by BSSID, and the "mine" marks live in `owned` (keyed by BSSID) so
+                        // they survive a replacement; `deauth_client` cannot, since its station list
+                        // just changed.
+                        let old = std::mem::take(&mut self.aps);
+                        let keep_selected = self.aps.get(self.selected.unwrap_or(usize::MAX)).map(|a| a.bssid.clone());
                         self.aps = aps;
+                        if !old.is_empty() {
+                            self.push(format!("pass {}: {} networks", self.passes, self.aps.len()));
+                        }
+                        if let Some(b) = keep_selected {
+                            self.selected = self.aps.iter().position(|a| a.bssid == b);
+                        } else {
+                            self.selected = None;
+                        }
                         self.survey_guest = survey_guest;
-                        self.selected = None;
                         self.deauth_client.clear();
                         let n = self.aps.len();
-                        self.push(format!("{n} networks"));
+                        let g = groups_of(&self.aps).len();
+                        if old.is_empty() {
+                            self.push(format!("{n} networks in {g} groups"));
+                        }
+                    }
+                    Msg::Picked(which, path) => {
+                        // Applied only if it still looks like a path; the operator may have typed
+                        // something odd in the panel's text field.
+                        if !valid_local_path(&path) {
+                            self.push("that selection cannot be used as a path".to_string());
+                            continue;
+                        }
+                        match which {
+                            Pick::OutDir => {
+                                match ensure_private_dir(&path) {
+                                    Ok(()) => {
+                                        self.local_out.clone_from(&path);
+                                        self.push(format!("Captures: {path}"));
+                                        self.record_event("Output directory changed");
+                                    }
+                                    Err(e) => self.push(format!("warning: {e}")),
+                                }
+                            }
+                            Pick::Wordlist => {
+                                self.local_wordlist.clone_from(&path);
+                                self.push(format!("Wordlist: {path}"));
+                            }
+                        }
                     }
                     Msg::Done(Ok(())) => {
                         if self.last_action == Some(Action::Scan) && self.survey_guest.is_none() {
@@ -547,6 +876,7 @@ impl App {
                             self.push("[done]");
                         }
                         self.busy = false;
+                        self.finish_job(true);
                     }
                     Msg::Done(Err(e)) => {
                         if self.last_action == Some(Action::Scan) {
@@ -557,6 +887,7 @@ impl App {
                         }
                         self.push(format!("[ERROR] {e}"));
                         self.busy = false;
+                        self.finish_job(false);
                     }
                 }
             }
@@ -590,7 +921,16 @@ impl App {
             self.push("busy - wait for the current job");
             return;
         }
-        let bssid = self.selected.and_then(|i| self.aps.get(i)).map(|a| a.bssid.clone()).unwrap_or_default();
+        // A queued job names its own target; the cursor only applies to a job the operator started
+        // by hand. Taking the pending job first is what keeps a batch from drifting onto whatever row
+        // happens to be highlighted when the previous job finishes.
+        let job = self.pending.take();
+        let bssid = job
+            .as_ref()
+            .map(|j| j.bssid.clone())
+            .unwrap_or_else(|| {
+                self.selected.and_then(|i| self.aps.get(i)).map(|a| a.bssid.clone()).unwrap_or_default()
+            });
         let needs_target = matches!(action, Action::Pmkid | Action::DeauthCapture | Action::CrackLocal | Action::CrackRemote);
         if needs_target && !valid_mac(&bssid) {
             self.push("select a target network first (valid BSSID)");
@@ -612,7 +952,14 @@ impl App {
             self.survey_guest = None;
             self.deauth_client.clear();
         }
-        let client = self.deauth_client.clone();
+        let mut client = self.deauth_client.clone();
+        // A queued deauth carries the station chosen when the batch was built, not whatever is
+        // highlighted now: the cursor moves on while the queue is still running.
+        if let Some(j) = job.as_ref() {
+            if !j.client.is_empty() {
+                client.clone_from(&j.client);
+            }
+        }
 
         // ---- native backend: run wifi-audit on THIS machine, no ssh, no guest, no root.
         if self.native {
@@ -636,10 +983,10 @@ impl App {
                 self.push("A local path setting contains characters that cannot be used.");
                 return;
             }
-            let chan = self
-                .selected
-                .and_then(|i| self.aps.get(i))
-                .map(|a| a.channel.max(0) as u32)
+            let chan = job
+                .as_ref()
+                .map(|j| j.chan)
+                .or_else(|| self.selected.and_then(|i| self.aps.get(i)).map(|a| a.channel.max(0) as u32))
                 .unwrap_or(0);
             let secs = self.seconds;
             let tx = self.tx.clone().unwrap();
@@ -759,6 +1106,101 @@ mod tests {
             .map(|s| s.as_str())
     }
 
+    fn ap(bssid: &str, essid: &str, chan: i64, signal: i64, clients: &[&str]) -> Ap {
+        Ap {
+            bssid: bssid.into(),
+            essid: essid.into(),
+            privacy: "WPA2".into(),
+            akm: "PSK".into(),
+            raw_akm: "1027074".into(),
+            channel: chan,
+            signal: Some(signal),
+            clients: clients.len() as i64,
+            clients_macs: clients.iter().map(|c| c.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn a_mesh_ssid_is_one_network_with_several_access_points() {
+        // This is the real shape of the operator's WLAN: three nodes of LAB_WIFI_2.4 on three
+        // channels, plus a neighbour. Listing four "networks" made the mesh look like four targets.
+        let aps = vec![
+            ap("02:00:5e:10:00:a3", "LAB_WIFI_2.4", 6, -38, &["aa:aa:aa:aa:aa:aa"]),
+            ap("02:00:5e:10:00:a8", "LAB_WIFI_2.4", 9, -59, &[]),
+            ap("02:00:5e:10:00:a9", "LAB_WIFI_2.4", 6, -63, &["bb:bb:bb:bb:bb:bb"]),
+            ap("cc:cc:cc:cc:cc:cc", "NEIGHBOUR", 1, -70, &[]),
+        ];
+        let g = groups_of(&aps);
+        assert_eq!(g.len(), 2, "two SSIDs, not five BSSIDs: {g:?}");
+        assert_eq!(g[0].name(), "LAB_WIFI_2.4");
+        assert_eq!(g[0].nodes.len(), 3);
+        // Ordered by the strongest node, so the network you can actually reach is at the top.
+        assert_eq!(g[1].name(), "NEIGHBOUR");
+
+        // Two cloaked BSSIDs are NOT one network: they may belong to different owners, and merging
+        // them would let a deauth aimed at "the hidden network" hit a stranger's.
+        let hidden = vec![ap("11:11:11:11:11:11", "", 1, -50, &[]), ap("22:22:22:22:22:22", "", 6, -55, &[])];
+        let hg = groups_of(&hidden);
+        assert_eq!(hg.len(), 2, "hidden BSSs stay separate: {hg:?}");
+        assert_ne!(hg[0].name(), hg[1].name());
+    }
+
+    #[test]
+    fn a_batch_deauth_only_covers_networks_marked_as_mine() {
+        let aps = vec![
+            ap("02:00:5e:10:00:a3", "LAB_WIFI_2.4", 6, -38, &["aa:aa:aa:aa:aa:aa"]),
+            ap("02:00:5e:10:00:a8", "LAB_WIFI_2.4", 9, -59, &["cc:cc:cc:cc:cc:cc"]),
+            ap("cc:cc:cc:cc:cc:cc", "NEIGHBOUR", 1, -70, &["dd:dd:dd:dd:dd:dd"]),
+        ];
+        // Nothing marked: the transmitting batch is empty, so the button cannot fire at the band.
+        assert!(deauth_jobs(&aps, &[]).is_empty());
+        // One node marked: only that node is queued, and it carries the station to unicast to.
+        let owned = vec!["02:00:5e:10:00:a3".to_string()];
+        let jobs = deauth_jobs(&aps, &owned);
+        assert_eq!(jobs.len(), 1, "the neighbour is not in range of this button: {jobs:?}");
+        assert_eq!(jobs[0].bssid, "02:00:5e:10:00:a3");
+        assert_eq!(jobs[0].chan, 6, "each job keeps its own node's channel");
+        assert_eq!(jobs[0].client, "aa:aa:aa:aa:aa:aa");
+        // A marked access point with no observed station is skipped rather than deauthed blindly:
+        // with no address the frame would have to be broadcast, which drops every client at once.
+        let no_client = vec![ap("ee:ee:ee:ee:ee:ee", "MINE", 1, -40, &[])];
+        assert!(deauth_jobs(&no_client, &["ee:ee:ee:ee:ee:ee".to_string()]).is_empty());
+        // The passive batch has no such gate and no such limit - listening harms nobody.
+        assert_eq!(harvest_jobs(&aps).len(), 3);
+        assert!(harvest_jobs(&aps).iter().all(|j| j.action == Action::Pmkid));
+    }
+
+    #[test]
+    fn captures_default_to_the_platform_location_and_are_created_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = default_captures_dir();
+        assert!(!d.is_empty(), "an empty default would put captures in the working directory");
+        assert!(!d.ends_with('/'), "a trailing slash reads like a mistake: {d}");
+        if cfg!(target_os = "macos") {
+            assert!(
+                d.ends_with("Library/Application Support/Wi-Fi Audit/Captures"),
+                "macOS application data belongs in Application Support, not loose in $HOME: {d}"
+            );
+        }
+        // The whole chain is created, and the mode is forced private whatever the umask said.
+        let root = std::env::temp_dir().join(format!("wg-captures-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let deep = root.join("Application Support/Wi-Fi Audit/Captures");
+        ensure_private_dir(&deep.display().to_string()).expect("must create the whole chain");
+        let mode = std::fs::metadata(&deep).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700, "a directory holding .22000 digests cannot be group-readable");
+        ensure_private_dir(&deep.display().to_string()).expect("an existing directory is not an error");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn a_pick_is_still_checked_as_a_path_before_it_reaches_the_tool() {
+        // The system panel returns a clean path, but the field next to it is editable.
+        assert!(valid_local_path("/Users/x/Library/Application Support/Wi-Fi Audit/Captures"));
+        assert!(!valid_local_path("two\nlines"));
+        assert!(!valid_local_path("with\0nul"));
+    }
+
     #[test]
     fn survey_failures_identify_the_stage_host_and_reported_cause() {
         let (tx, _) = channel();
@@ -873,7 +1315,7 @@ mod tests {
 
     #[test]
     fn json_parses_the_contracts_fields() {
-        let j = r#"{"aps":[{"bssid":"02:00:5e:10:00:a1","channel":1,"privacy":"WPA2","cipher":"CCMP","akm":"PSK","raw_akm":"PSK/SAE","signal":-36,"essid":"HOME_2.4","clients":2}]}"#;
+        let j = r#"{"aps":[{"bssid":"02:00:5e:10:00:a1","channel":1,"privacy":"WPA2","cipher":"CCMP","akm":"PSK/SAE","raw_akm":"PSK/SAE","signal":-36,"essid":"HOME_2.4","clients":2}]}"#;
         let aps = parse_aps(j).unwrap();
         assert_eq!(aps.len(), 1);
         assert_eq!(aps[0].raw_akm, "PSK/SAE"); // transition half preserved for display
