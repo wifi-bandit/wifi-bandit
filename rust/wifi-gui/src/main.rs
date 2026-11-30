@@ -28,7 +28,8 @@
 use eframe::egui;
 use std::io::Write;
 #[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::thread;
@@ -138,17 +139,82 @@ fn ensure_private_dir(p: &str) -> Result<(), String> {
             }
             Ok(())
         }
-        Err(_) => {
-            std::fs::create_dir_all(&path).map_err(|e| format!("cannot create {}: {e}", path.display()))?;
-            // We created it, so its mode is ours to set. Verified as a real directory first.
-            let md = std::fs::symlink_metadata(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-            if md.file_type().is_symlink() || !md.is_dir() {
-                return Err(format!("{} was not created as a real directory", path.display()));
+        Err(_) => create_private(&path),
+    }
+}
+
+/// Create the missing tail of a path, one component at a time, refusing to build underneath
+/// anything another user could write into.
+///
+/// This is deliberately the same shape as wifi-audit's `ensure_out`. The two programs used to
+/// diverge here - the panel called `create_dir_all`, which creates whatever it is told without
+/// asking who owns the directories it passes through - and a safety gate that exists in one binary
+/// and not the other is not a gate. The rule: the chain that is checked and the chain that is used
+/// must be the same string, so creation starts from the canonicalized existing prefix.
+fn create_private(path: &Path) -> Result<(), String> {
+    let mut missing: Vec<PathBuf> = Vec::new();
+    let mut cur = path.to_path_buf();
+    loop {
+        let parent = match cur.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+            _ => return Err(format!("cannot find an existing parent of {}", path.display())),
+        };
+        match std::fs::symlink_metadata(&cur) {
+            Ok(md) if md.is_dir() && !md.file_type().is_symlink() => break,
+            Ok(md) if md.file_type().is_symlink() => {
+                return Err(format!("{} is a symlink, not a directory", cur.display()));
             }
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))
-                .map_err(|e| format!("cannot set 0700 on {}: {e}", path.display()))
+            Ok(_) => return Err(format!("{} exists and is not a directory", cur.display())),
+            Err(_) => {
+                missing.push(cur.clone());
+                cur = parent;
+            }
         }
     }
+    // Every directory we are about to write into, all the way up, must be ours or root's and not
+    // writable by anybody else. `/private/tmp` fails this, which is the point.
+    let me = uid();
+    let mut up: Option<&Path> = Some(cur.as_path());
+    while let Some(d) = up {
+        let md = std::fs::metadata(d).map_err(|e| format!("cannot stat {}: {e}", d.display()))?;
+        if !md.is_dir() {
+            return Err(format!("{} is not a directory", d.display()));
+        }
+        if md.mode() & 0o022 != 0 {
+            return Err(format!(
+                "{} is writable beyond its owner (mode {:o}) - not a safe place for captures",
+                d.display(),
+                md.mode() & 0o777
+            ));
+        }
+        if md.uid() != 0 && md.uid() != me {
+            return Err(format!("{} is owned by uid {}, not by you", d.display(), md.uid()));
+        }
+        up = d.parent();
+    }
+    let mut built = std::fs::canonicalize(&cur).map_err(|e| format!("{}: {e}", cur.display()))?;
+    for comp in missing.iter().rev() {
+        let name = comp.file_name().ok_or_else(|| format!("{} has no name", comp.display()))?;
+        built = built.join(name);
+        std::fs::DirBuilder::new().mode(0o700).create(&built)
+            .map_err(|e| format!("cannot create {}: {e}", built.display()))?;
+        let md = std::fs::symlink_metadata(&built).map_err(|e| format!("{}: {e}", built.display()))?;
+        if md.file_type().is_symlink() || !md.is_dir() {
+            return Err(format!("{} was not created as a real directory", built.display()));
+        }
+        std::fs::set_permissions(&built, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("cannot set 0700 on {}: {e}", built.display()))?;
+        built = std::fs::canonicalize(&built).map_err(|e| format!("{}: {e}", built.display()))?;
+    }
+    Ok(())
+}
+
+/// The uid this process runs as. The panel never runs as root, so the only question a path check can
+/// ask is whether a directory belongs to the operator - and answering it with the pid, as a first
+/// draft here did, silently compares the wrong numbers and rejects almost everything.
+fn uid() -> u32 {
+    // SAFETY: getuid() takes no arguments and cannot fail.
+    unsafe { libc::getuid() }
 }
 
 /// Which of the two local paths a native folder/file picker is answering for. Carried with the
@@ -436,32 +502,21 @@ enum Msg {
     Picked(Pick, String),
 }
 
-/// Ask macOS for a folder or file through the standard panel, on the calling thread. Returns None
-/// when the operator cancels (osascript exits 128) or when the helper is missing.
+/// Show the standard system panel for one of the two local paths. Returns None when the operator
+/// cancels.
 ///
-/// `osascript` is used rather than a dialog crate because it is the real system panel - it shows
-/// favourites, can navigate to `~/Library`, and obeys the sandbox - and it adds no dependency to an
-/// app whose only job is to drive a CLI. The value it prints is a path, nothing else.
-fn osascript_pick(folder: bool) -> Option<String> {
-    let verb = if folder { "choose folder" } else { "choose file" };
-    let prompt = if folder {
-        "Choose where captures are written"
+/// `rfd` is already the dialog mechanism in this app (the password-tools panel picks a wordlist with
+/// it), so the settings fields use the same one rather than spawning `osascript` as a second way to
+/// open a panel - two mechanisms drift, and only one of them would get fixed.
+fn system_pick(folder: bool) -> Option<String> {
+    let dlg = rfd::FileDialog::new();
+    let dlg = if folder {
+        dlg.set_title("Choose where captures are written")
     } else {
-        "Choose a wordlist"
+        dlg.set_title("Choose a wordlist")
     };
-    let out = Command::new("osascript")
-        .arg("-e")
-        .arg(format!("POSIX path of ({verb} with prompt \"{prompt}\")"))
-        .stdin(Stdio::null())
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    // POSIX paths from AppleScript end with a slash on folders; the tool treats the string as a path
-    // either way, but a trailing slash in a settings field looks like a mistake to the operator.
-    Some(s.trim_end_matches('/').to_string())
+    let picked = if folder { dlg.pick_folder() } else { dlg.pick_file() };
+    picked.map(|p| p.display().to_string())
 }
 
 /// Run argv to completion, streaming combined stdout+stderr to tx, then send Done.
@@ -812,7 +867,7 @@ impl App {
         let folder = which == Pick::OutDir;
         if let Some(tx) = self.tx.clone() {
             thread::spawn(move || {
-                if let Some(p) = osascript_pick(folder) {
+                if let Some(p) = system_pick(folder) {
                     tx.send(Msg::Picked(which, p)).ok();
                 }
             });
@@ -1253,6 +1308,30 @@ mod tests {
         let fresh = base.join("Application Support/Wi-Fi Audit/Captures");
         ensure_private_dir(&fresh.display().to_string()).expect("creates the chain");
         assert_eq!(std::fs::metadata(&fresh).unwrap().permissions().mode() & 0o777, 0o700);
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn the_panel_refuses_to_create_captures_underneath_a_directory_it_does_not_own() {
+        // The previous panel code called create_dir_all, which creates whatever it is told without
+        // asking who could write in the directories it passes through. This is the case that
+        // distinguishes the two: a world-writable ancestor.
+        let base = std::env::temp_dir().join(format!("wg-anc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let shared = base.join("shared");
+        std::fs::create_dir(&shared).unwrap();
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o777)).unwrap();
+
+        let target = shared.join("Wi-Fi Audit/Captures");
+        let e = ensure_private_dir(&target.display().to_string())
+            .expect_err("must not build under a directory anyone can write into");
+        assert!(e.contains("writable beyond its owner"), "{e}");
+        assert!(
+            !std::path::Path::new(&target).exists(),
+            "and nothing may have been created anyway"
+        );
         std::fs::remove_dir_all(&base).ok();
     }
 

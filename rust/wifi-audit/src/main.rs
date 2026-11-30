@@ -632,20 +632,76 @@ pub fn ensure_out(dir: &Path) -> Result<(), String> {
     }
     // The existing part must be safe to create underneath: a component writable by anyone else lets
     // another user swap the directory we are about to make for a symlink or a link of their own.
+    //
+    // TWO chains are checked, because they are not the same set of directories.
+    // `check_private_ancestry` canonicalizes first, so it inspects the RESOLVED chain - and on macOS
+    // `/var` and `/etc` are links, so that is the right thing to judge for permissions. But creation
+    // happens along the LEXICAL path, which can pass through a directory owned by somebody else,
+    // mode 777, on its way to the symlink that resolves into a private place. Checking only the
+    // resolved chain would let the tool create underneath that directory anyway.
     check_private_ancestry(&cur).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-    // Create the missing components from the top down, each non-recursively, then force the mode on
-    // the leaf - and only the leaf, and only because we just made it.
-    for comp in missing.iter().rev() {
-        DirBuilder::new().mode(0o700).create(comp)
-            .map_err(|e| format!("cannot create {}: {e}", comp.display()))?;
+    check_lexical_ancestry(&cur).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    // Create from the canonicalized prefix, not from the operator's string: the chain that was
+    // checked and the chain that is used have to be the same chain.
+    let base = fs::canonicalize(&cur).map_err(|e| format!("{}: {e}", cur.display()))?;
+    let names: Vec<&std::ffi::OsStr> = missing
+        .iter()
+        .rev()
+        .filter_map(|p| p.file_name())
+        .collect();
+    if names.len() != missing.len() {
+        return Err(format!("{} has a component with no name", dir.display()));
+    }
+    let mut built = base;
+    for name in &names {
+        built = built.join(name);
+        DirBuilder::new().mode(0o700).create(&built)
+            .map_err(|e| format!("cannot create {}: {e}", built.display()))?;
         // mkdir's mode is masked by umask, so set it explicitly on what we created. Re-read with
-        // symlink_metadata first: if the entry is no longer the directory we made, stop.
-        let md = fs::symlink_metadata(comp).map_err(|e| format!("{}: {e}", comp.display()))?;
+        // symlink_metadata first: if the entry is no longer the directory we made, stop. The window
+        // between that check and the chmod is only open to a uid that can write in the parent - and
+        // both ancestry checks above just established that is only us.
+        let md = fs::symlink_metadata(&built).map_err(|e| format!("{}: {e}", built.display()))?;
         if md.file_type().is_symlink() || !md.is_dir() {
-            return Err(format!("{} was not created as a real directory", comp.display()));
+            return Err(format!("{} was not created as a real directory", built.display()));
         }
-        fs::set_permissions(comp, fs::Permissions::from_mode(0o700))
-            .map_err(|e| format!("cannot set 0700 on {}: {e}", comp.display()))?;
+        fs::set_permissions(&built, fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("cannot set 0700 on {}: {e}", built.display()))?;
+        // Continue from what is now on disk, resolved, so a component that turns out to be a link is
+        // followed once, deliberately, and the next mkdir lands where the checks said it would.
+        built = fs::canonicalize(&built).map_err(|e| format!("{}: {e}", built.display()))?;
+    }
+    Ok(())
+}
+
+/// Walk the LEXICAL parents and require each to be a directory nobody but root or us can write into.
+/// Unlike `check_private_ancestry` this does not canonicalize - its whole job is to notice that the
+/// string the operator gave passes through somebody else's writable directory. SUDO_UID is accepted,
+/// as in `check_outdir`, because the operator's own home is the normal case under sudo.
+fn check_lexical_ancestry(p: &Path) -> Result<(), String> {
+    let me = uid();
+    let sudo_uid: u32 = env::var("SUDO_UID").ok().and_then(|v| v.parse().ok()).unwrap_or(me);
+    let mut cur = Some(p);
+    while let Some(d) = cur {
+        // metadata() follows a link here on purpose: what matters is who can write in the directory
+        // the path actually goes through. A link that is itself planted in a private directory cannot
+        // be swapped by anyone else, so resolving it is safe.
+        let md = match fs::metadata(d) {
+            Ok(m) => m,
+            // A missing component above the point we stopped at is not possible (we stopped at the
+            // first existing one); anything else is a refusal, not a pass.
+            Err(e) => return Err(format!("cannot stat {}: {e}", d.display())),
+        };
+        if !md.is_dir() {
+            return Err(format!("{} is not a directory", d.display()));
+        }
+        if md.mode() & 0o022 != 0 {
+            return Err(format!("{} writable beyond its owner (mode {:o})", d.display(), md.mode() & 0o777));
+        }
+        if md.uid() != 0 && md.uid() != me && md.uid() != sudo_uid {
+            return Err(format!("{} owned by uid {}", d.display(), md.uid()));
+        }
+        cur = d.parent();
     }
     Ok(())
 }
@@ -2063,6 +2119,41 @@ mod tests {
         assert!(write_secure(&p, b"other").is_err());
         assert_eq!(fs::read_to_string(&p).unwrap(), "secret");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn it_refuses_to_build_underneath_a_directory_somebody_else_could_write() {
+        // The check that canonicalizes alone would pass this: the RESOLVED chain is private, but the
+        // LEXICAL path - the string creation actually uses - goes through a directory anyone can
+        // write in, and that is where a planted symlink lives.
+        let base = test_base().join(format!("wa-lex-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        DirBuilder::new().recursive(true).mode(0o700).create(&base).unwrap();
+        let open = base.join("shared");
+        DirBuilder::new().mode(0o777).create(&open).unwrap();
+        fs::set_permissions(&open, fs::Permissions::from_mode(0o777)).unwrap();
+        let target = open.join("Wi-Fi Audit/Captures");
+        let e = ensure_out(&target).expect_err("must not create under a world-writable ancestor");
+        assert!(e.contains("writable beyond its owner"), "{e}");
+        assert!(!target.exists(), "and it must not have been created anyway: {target:?}");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_symlink_inside_the_path_is_refused_rather_than_followed_when_creating() {
+        let base = test_base().join(format!("wa-sym-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        DirBuilder::new().recursive(true).mode(0o700).create(&base).unwrap();
+        let real = base.join("real");
+        DirBuilder::new().mode(0o700).create(&real).unwrap();
+        let link = base.join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        // Creating THROUGH a link means the directory that lands is not the one the path names, so
+        // the tool refuses instead of resolving it quietly.
+        let e = ensure_out(&link.join("Captures")).expect_err("a symlinked component must be refused");
+        assert!(e.contains("symlink"), "{e}");
+        assert!(!real.join("Captures").exists(), "nothing may be created through the link: {e}");
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
