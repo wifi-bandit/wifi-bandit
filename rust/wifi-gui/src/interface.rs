@@ -1,4 +1,11 @@
+mod appearance;
+pub(crate) use appearance::configure;
+use appearance::{BUTTON_BLUE, PRESSED_BLUE, Palette};
+#[cfg(target_os = "macos")]
+mod toolbar;
 mod tools;
+#[cfg(target_os = "macos")]
+pub(crate) use toolbar::Toolbar;
 pub(super) use tools::AuditTools;
 
 use super::{Action, App};
@@ -6,14 +13,6 @@ use eframe::egui::{
     self, Align, Button, Color32, FontId, Frame, Layout, Margin, RichText, ScrollArea, Stroke,
     TextEdit, TextStyle, Ui,
 };
-
-const CANVAS: Color32 = Color32::from_rgb(245, 248, 248);
-const RAIL: Color32 = Color32::from_rgb(22, 49, 54);
-const INK: Color32 = Color32::from_rgb(23, 48, 52);
-const MUTED: Color32 = Color32::from_rgb(75, 100, 104);
-const BORDER: Color32 = Color32::from_rgb(193, 208, 209);
-const TEAL: Color32 = Color32::from_rgb(0, 101, 90);
-const TINT: Color32 = Color32::from_rgb(225, 242, 237);
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum View {
@@ -25,6 +24,14 @@ pub(super) enum View {
 }
 
 impl View {
+    const ALL: [Self; 5] = [
+        Self::Survey,
+        Self::PasswordPolicy,
+        Self::FileCatalog,
+        Self::Activity,
+        Self::Settings,
+    ];
+
     fn title(self) -> &'static str {
         match self {
             Self::Survey => "Network survey",
@@ -36,50 +43,7 @@ impl View {
     }
 }
 
-pub(super) fn configure(ctx: &egui::Context) {
-    let mut fonts = egui::FontDefinitions::default();
-    let mut headings = fonts.families[&egui::FontFamily::Proportional].clone();
-    #[cfg(target_os = "macos")]
-    if let Ok(bytes) = std::fs::read("/System/Library/Fonts/Supplemental/Arial Bold.ttf") {
-        fonts.font_data.insert(
-            "system-bold".into(),
-            egui::FontData::from_owned(bytes).into(),
-        );
-        headings.insert(0, "system-bold".into());
-    }
-    fonts
-        .families
-        .insert(egui::FontFamily::Name("headings".into()), headings);
-    ctx.set_fonts(fonts);
-    ctx.set_theme(egui::Theme::Light);
-    ctx.style_mut(|style| {
-        style
-            .text_styles
-            .insert(TextStyle::Body, FontId::proportional(15.0));
-        style
-            .text_styles
-            .insert(TextStyle::Button, FontId::proportional(15.0));
-        style
-            .text_styles
-            .insert(TextStyle::Heading, FontId::proportional(21.0));
-        style.spacing.item_spacing = egui::vec2(9.0, 9.0);
-        style.spacing.button_padding = egui::vec2(12.0, 7.0);
-        style.spacing.interact_size.y = 34.0;
-        let v = &mut style.visuals;
-        v.panel_fill = CANVAS;
-        v.extreme_bg_color = Color32::WHITE;
-        v.widgets.noninteractive.fg_stroke.color = INK;
-        v.widgets.noninteractive.bg_stroke.color = BORDER;
-        v.widgets.inactive.weak_bg_fill = Color32::WHITE;
-        v.widgets.inactive.bg_stroke = Stroke::new(1.0, BORDER);
-        v.widgets.hovered.weak_bg_fill = TINT;
-        v.widgets.hovered.bg_stroke = Stroke::new(1.0, TEAL);
-        v.selection.bg_fill = TINT;
-        v.selection.stroke = Stroke::new(1.0, TEAL);
-    });
-}
-
-// The same radio mark identifies the app and the empty survey surface.
+// A scalable Wi-Fi mark for the survey empty state.
 fn radio_mark(ui: &mut Ui, size: f32, color: Color32) {
     let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(size), egui::Sense::hover());
     let origin = rect.center_bottom() - egui::vec2(0.0, size * 0.19);
@@ -100,62 +64,70 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain(ctx);
         let compact = ctx.screen_rect().width() < 850.0;
-        let nav_frame = Frame::new().fill(RAIL).inner_margin(Margin::same(16));
-        if compact {
-            egui::TopBottomPanel::top("navigation")
-                .frame(nav_frame)
-                .show(ctx, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        self.brand(ui);
-                        self.navigation(ui);
-                    });
+        #[cfg(target_os = "macos")]
+        let native_navigation = self.toolbar.is_some();
+        #[cfg(not(target_os = "macos"))]
+        let native_navigation = false;
+        #[cfg(target_os = "macos")]
+        if let Some(page) = self.toolbar.as_ref().and_then(Toolbar::take_request) {
+            self.navigate(page);
+        }
+        if !native_navigation {
+            egui::TopBottomPanel::top("navigation").show(ctx, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    for page in View::ALL {
+                        if ui
+                            .selectable_label(self.view == page, page.title())
+                            .clicked()
+                        {
+                            self.navigate(page);
+                        }
+                    }
                 });
-        } else {
-            egui::SidePanel::left("navigation")
-                .exact_width(186.0)
-                .resizable(false)
-                .frame(nav_frame)
-                .show(ctx, |ui| {
-                    ui.horizontal(|ui| self.brand(ui));
-                    ui.add_space(25.0);
-                    ui.with_layout(Layout::top_down_justified(Align::Min), |ui| {
-                        self.navigation(ui)
-                    });
-                });
+            });
         }
 
-        // A permanent strip with the three facts that change underneath the operator: which radio is
-        // selected, whether it is free, and where output is going. The alternative was discovering
-        // them from a failed job's exit message.
         egui::TopBottomPanel::bottom("status")
             .frame(
                 Frame::new()
-                    .fill(RAIL)
-                    .inner_margin(Margin::symmetric(16, 8)),
+                    .fill(ctx.style().visuals.faint_bg_color)
+                    .inner_margin(Margin::symmetric(16, 5)),
             )
             .show(ctx, |ui| {
+                let p = Palette::of(ui);
                 ui.horizontal(|ui| {
                     let radio = if self.native {
                         "This Mac · mt76x2u"
                     } else {
                         "Kali guest"
                     };
-                    ui.label(RichText::new(radio).size(12.0).color(Color32::from_rgb(190, 214, 208)));
+                    ui.label(RichText::new(radio).size(12.0).color(p.secondary));
                     ui.separator();
-                    let state = if self.busy {
-                        "radio busy"
+                    ui.label(
+                        RichText::new(if self.busy { "Radio busy" } else { "Idle" })
+                            .size(12.0)
+                            .color(p.secondary),
+                    );
+                    let dir = if self.native {
+                        &self.local_out
                     } else {
-                        "idle"
+                        &self.out_dir
                     };
-                    ui.label(RichText::new(state).size(12.0).color(Color32::from_rgb(190, 214, 208)));
+                    let dir = if dir.is_empty() {
+                        "Default folder"
+                    } else {
+                        dir
+                    };
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let dir = if self.native { &self.local_out } else { &self.out_dir };
-                        ui.label(
-                            RichText::new(format!("captures → {dir}"))
-                                .size(12.0)
-                                .monospace()
-                                .color(Color32::from_rgb(190, 214, 208)),
-                        );
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!("Captures  ·  {dir}"))
+                                    .size(12.0)
+                                    .color(p.secondary),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(dir);
                     });
                 });
             });
@@ -163,185 +135,134 @@ impl eframe::App for App {
         egui::CentralPanel::default()
             .frame(
                 Frame::new()
-                    .fill(CANVAS)
+                    .fill(ctx.style().visuals.panel_fill)
                     .inner_margin(Margin::same(if compact { 18 } else { 28 })),
             )
             .show(ctx, |ui| {
                 ScrollArea::vertical().id_salt(self.view).show(ui, |ui| {
                     let width = match self.view {
-                        View::Survey => ui.available_width(),
+                        View::Survey if !self.aps.is_empty() => ui.available_width(),
                         _ => ui.available_width().min(784.0),
                     };
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(width, 0.0),
-                        Layout::top_down(Align::Min),
-                        |ui| {
-                            ui.set_width(width);
-                            ui.horizontal(|ui| {
-                                ui.label(title(self.view.title(), 26.0));
-                                if self.busy {
-                                    ui.spinner();
-                                }
-                            });
-                            // One line that says what the page does, so the heading is not carrying
-                            // the whole explanation at 32 points.
-                            ui.label(
-                                RichText::new(match self.view {
-                                    View::Survey => {
-                                        "Passive survey of the radio, then what applies to a target"
+                    ui.vertical_centered(|ui| {
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(width, 0.0),
+                            Layout::top_down(Align::Min),
+                            |ui| {
+                                ui.set_width(width);
+                                ui.horizontal(|ui| {
+                                    ui.label(title(self.view.title(), 26.0));
+                                    if self.busy {
+                                        ui.spinner();
                                     }
-                                    View::PasswordPolicy => "Check candidate passwords against policy",
-                                    View::FileCatalog => "Files this session produced",
-                                    View::Activity => "What ran, when, and what it said",
-                                    View::Settings => "Radio, regulatory code and paths",
-                                })
-                                .size(13.0)
-                                .color(MUTED),
-                            );
-                            ui.add_space(10.0);
-                            match self.view {
-                                View::Survey => self.survey(ui),
-                                View::PasswordPolicy => self
-                                    .audit_tools
-                                    .get_or_insert_with(AuditTools::new)
-                                    .policy_page(ui),
-                                View::FileCatalog => self
-                                    .audit_tools
-                                    .get_or_insert_with(AuditTools::new)
-                                    .catalog_page(ui),
-                                View::Activity => self.activity(ui),
-                                View::Settings => self.settings(ui),
-                            }
-                        },
-                    );
+                                });
+                                ui.add_space(12.0);
+                                match self.view {
+                                    View::Survey => self.survey(ui),
+                                    View::PasswordPolicy => self
+                                        .audit_tools
+                                        .get_or_insert_with(AuditTools::new)
+                                        .policy_page(ui),
+                                    View::FileCatalog => self
+                                        .audit_tools
+                                        .get_or_insert_with(AuditTools::new)
+                                        .catalog_page(ui),
+                                    View::Activity => self.activity(ui),
+                                    View::Settings => self.settings(ui),
+                                }
+                            },
+                        );
+                    });
                 });
             });
+        #[cfg(target_os = "macos")]
+        if let Some(toolbar) = &self.toolbar {
+            toolbar.sync(self.view);
+        }
     }
 }
 
 impl App {
-    fn brand(&self, ui: &mut Ui) {
-        radio_mark(ui, 27.0, Color32::from_rgb(128, 225, 194));
-        ui.label(
-            RichText::new("Wi-Fi Audit")
-                .size(19.0)
-                .color(Color32::WHITE),
-        );
-    }
-
-    fn navigation(&mut self, ui: &mut Ui) {
-        ui.scope(|ui| {
-            let v = ui.visuals_mut();
-            v.widgets.inactive.weak_bg_fill = RAIL;
-            v.widgets.inactive.bg_stroke = Stroke::NONE;
-            v.widgets.hovered.weak_bg_fill = Color32::from_rgb(44, 80, 83);
-            v.widgets.active.weak_bg_fill = Color32::from_rgb(54, 92, 91);
-            v.selection.bg_fill = Color32::from_rgb(44, 83, 82);
-            v.selection.stroke = Stroke::new(1.0, Color32::from_rgb(143, 205, 188));
-            for page in [
-                View::Survey,
-                View::PasswordPolicy,
-                View::FileCatalog,
-                View::Activity,
-                View::Settings,
-            ] {
-                if ui
-                    .add(
-                        Button::new(RichText::new(page.title()).color(Color32::WHITE))
-                            .corner_radius(6)
-                            .selected(self.view == page),
-                    )
-                    .clicked()
-                {
-                    if self.view == View::PasswordPolicy && self.view != page {
-                        if let Some(tools) = &mut self.audit_tools {
-                            tools.clear_sample();
-                        }
-                    }
-                    self.view = page;
-                }
-            }
-        });
+    fn navigate(&mut self, page: View) {
+        if self.view == View::PasswordPolicy
+            && page != self.view
+            && let Some(tools) = &mut self.audit_tools
+        {
+            tools.clear_sample();
+        }
+        self.view = page;
     }
 
     fn survey(&mut self, ui: &mut Ui) {
         // One row that says what the radio is and lets you start it. In native mode there is no
         // guest to name, so the host field must neither be shown as the subject of the panel nor
         // gate the button - that coupling is what made the guest the only possible path.
-        let (rail_fill, accent) = (Color32::from_rgb(0, 74, 68), TEAL);
-        ui.horizontal_top(|ui| {
-            ui.vertical(|ui| {
-                ui.label(RichText::new(if self.native { "RADIO" } else { "KALI GUEST" }).size(11.0).color(MUTED));
-                if self.native {
-                    ui.label(
-                        RichText::new("This Mac · userspace mt76x2u · no root")
-                            .size(15.0)
-                            .color(INK),
-                    );
-                } else {
-                    let width = (ui.available_width() - 20.0).clamp(140.0, 320.0);
-                    ui.add_sized(
-                        [width, 32.0],
-                        TextEdit::singleline(&mut self.guest)
-                            .vertical_align(Align::Center)
-                            .margin(Margin::symmetric(8, 4))
-                            .font(TextStyle::Monospace)
-                            .hint_text("user@host"),
-                    );
-                }
-                ui.label(
-                    RichText::new(format!(
-                        "{} s window · captures to {}",
-                        self.seconds,
-                        if self.native {
-                            if self.local_out.is_empty() { "the tool default".to_string() } else { self.local_out.clone() }
-                        } else {
-                            self.out_dir.clone()
-                        }
-                    ))
-                    .size(12.0)
-                    .color(MUTED),
-                );
-            });
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let enabled = !self.busy && (self.native || !self.guest.trim().is_empty());
-                // Live re-runs the whole survey window after window. It is a toggle with a stated
-                // cost, not a background thread: the radio reloads its firmware between passes, so
-                // the coverage has gaps, and pretending otherwise would misreport what was heard.
-                let live_label = if self.live { "Live · running" } else { "Live" };
-                if ui
-                    .selectable_label(self.live, RichText::new(live_label).color(if self.live {
-                        Color32::WHITE
+        let p = Palette::of(ui);
+        sheet(ui, |ui| {
+            let details_width = (ui.available_width() - 230.0).max(140.0);
+            ui.horizontal_top(|ui| {
+                ui.vertical(|ui| {
+                    ui.set_width(details_width);
+                    ui.label(title(if self.native { "This Mac" } else { "Kali guest" }, 14.0));
+                    if self.native {
+                        ui.label(
+                            RichText::new("MT7612U · userspace driver")
+                                .size(15.0)
+                                .color(p.ink),
+                        );
                     } else {
-                        INK
-                    }))
-                    .on_hover_text("Re-run the survey continuously. Each pass is a fresh capture window; a network that stops being heard disappears from the list.")
-                    .clicked()
-                {
-                    self.live = !self.live;
-                    if self.live && !self.busy {
-                        self.start(Action::Scan);
-                    } else if !self.live {
-                        self.push("live survey stopped");
+                        let width = (ui.available_width() - 20.0).clamp(140.0, 320.0);
+                        ui.add_sized(
+                            [width, 32.0],
+                            TextEdit::singleline(&mut self.guest)
+                                .vertical_align(Align::Center)
+                                .margin(Margin::symmetric(8, 4))
+                                .font(TextStyle::Monospace)
+                                .hint_text("user@host"),
+                        );
                     }
-                }
-                ui.scope(|ui| {
-                    let widgets = &mut ui.visuals_mut().widgets;
-                    widgets.inactive.weak_bg_fill = accent;
-                    widgets.inactive.fg_stroke.color = Color32::WHITE;
-                    widgets.hovered.weak_bg_fill = rail_fill;
-                    widgets.active.weak_bg_fill = RAIL;
+                    ui.label(
+                        RichText::new(format!("Survey duration  ·  {} s", self.seconds))
+                        .size(12.0)
+                        .color(p.secondary),
+                    );
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let enabled = !self.busy && (self.native || !self.guest.trim().is_empty());
+                    // Live re-runs the whole survey window after window. It is a toggle with a stated
+                    // cost, not a background thread: the radio reloads its firmware between passes, so
+                    // the coverage has gaps, and pretending otherwise would misreport what was heard.
+                    let live_label = if self.live { "Live · running" } else { "Live" };
                     if ui
-                        .add_enabled(
-                            enabled,
-                            Button::new(RichText::new("Scan networks").color(Color32::WHITE))
-                                .min_size(egui::vec2(148.0, 38.0))
-                                .corner_radius(7),
-                        )
+                        .selectable_label(self.live, live_label)
+                        .on_hover_text("Re-run the survey continuously. Each pass is a fresh capture window; a network that stops being heard disappears from the list.")
                         .clicked()
                     {
-                        self.start(Action::Scan);
+                        self.live = !self.live;
+                        if self.live && !self.busy {
+                            self.start(Action::Scan);
+                        } else if !self.live {
+                            self.push("live survey stopped");
+                        }
                     }
+                    ui.scope(|ui| {
+                        let widgets = &mut ui.visuals_mut().widgets;
+                        widgets.inactive.weak_bg_fill = BUTTON_BLUE;
+                        widgets.inactive.fg_stroke.color = Color32::WHITE;
+                        widgets.hovered.weak_bg_fill = PRESSED_BLUE;
+                        widgets.active.weak_bg_fill = PRESSED_BLUE;
+                        if ui
+                            .add_enabled(
+                                enabled,
+                                Button::new(RichText::new("Scan networks").color(Color32::WHITE))
+                                    .min_size(egui::vec2(116.0, 28.0))
+                                    .corner_radius(7),
+                            )
+                            .clicked()
+                        {
+                            self.start(Action::Scan);
+                        }
+                    });
                 });
             });
         });
@@ -350,7 +271,7 @@ impl App {
             let reason = reason.clone();
             sheet(ui, |ui| {
                 ui.horizontal_top(|ui| {
-                    ui.label(RichText::new("!").size(20.0).strong().color(Color32::from_rgb(176, 58, 46)));
+                    ui.label(RichText::new("!").size(20.0).strong().color(p.error));
                     ui.vertical(|ui| {
                         ui.label(title("Survey failed", 18.0));
                         // The tool's own words, in the tool's own font: this line is the diagnosis,
@@ -369,10 +290,16 @@ impl App {
             }
         }
         if self.aps.is_empty() {
-            let (title, note) = if self.busy && self.last_action == Some(Action::Scan) {
-                ("Survey in progress", "Listening. The window closes and results appear together.")
+            let (heading, note) = if self.busy && self.last_action == Some(Action::Scan) {
+                (
+                    "Survey in progress",
+                    "Listening. The window closes and results appear together.",
+                )
             } else if self.survey_guest.is_some() {
-                ("No networks found", "The survey finished and returned zero networks.")
+                (
+                    "No networks found",
+                    "The survey finished and returned zero networks.",
+                )
             } else if self.native {
                 (
                     "Ready for your first survey",
@@ -384,22 +311,18 @@ impl App {
                     "Attach the Wi-Fi adapter to the Kali guest, then choose Scan networks.",
                 )
             };
-            Frame::new()
-                .fill(Color32::WHITE)
-                .stroke(Stroke::new(1.0, BORDER))
-                .corner_radius(10)
-                .inner_margin(24)
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.vertical_centered(|ui| {
-                        ui.add_space(22.0);
-                        radio_mark(ui, 54.0, TEAL);
-                        ui.add_space(10.0);
-                        ui.heading(title);
-                        ui.label(RichText::new(note).color(MUTED));
-                        ui.add_space(30.0);
-                    });
-                });
+            let top = (ui.available_height() * 0.17).clamp(10.0, 72.0);
+            ui.vertical_centered(|ui| {
+                ui.add_space(top);
+                radio_mark(ui, 56.0, p.secondary);
+                ui.add_space(4.0);
+                ui.heading(heading);
+                ui.add(
+                    egui::Label::new(RichText::new(note).color(p.secondary))
+                        .halign(Align::Center)
+                        .wrap(),
+                );
+            });
             return;
         }
 
@@ -416,7 +339,7 @@ impl App {
             ui.label(
                 RichText::new(format!("{nodes} access points, grouped by SSID"))
                     .size(12.5)
-                    .color(MUTED),
+                    .color(p.secondary),
             );
         }
         let width = ui.available_width();
@@ -461,6 +384,7 @@ impl App {
     /// BSSID and one channel - grouping is a way of seeing, not a way of pretending the radio works
     /// on a name.
     fn group_list(&mut self, ui: &mut Ui, list_height: f32) {
+        let p = Palette::of(ui);
         let groups = super::groups_of(&self.aps);
         ScrollArea::vertical()
             .id_salt("group_rows")
@@ -489,8 +413,8 @@ impl App {
                         .all(|a| self.owned.contains(&a.bssid))
                         && !g.nodes.is_empty();
                     let frame = Frame::new()
-                        .fill(if picked { TINT } else { Color32::WHITE })
-                        .stroke(Stroke::new(if picked { 1.5 } else { 1.0 }, if picked { TEAL } else { BORDER }))
+                        .fill(if picked { p.tint } else { p.surface })
+                        .stroke(Stroke::new(if picked { 1.5 } else { 1.0 }, if picked { p.accent } else { p.separator }))
                         .corner_radius(8)
                         .inner_margin(Margin::same(12));
                     let resp = frame.show(ui, |ui| {
@@ -501,12 +425,12 @@ impl App {
                             ui.add_space(2.0);
                             paint_signal(ui, best);
                             ui.add_space(8.0);
-                            ui.label(RichText::new(g.name()).size(15.0).color(INK));
+                            ui.label(RichText::new(g.name()).size(15.0).color(p.ink));
                             if g.nodes.len() > 1 {
                                 ui.label(
                                     RichText::new(format!("{} nodes", g.nodes.len()))
                                         .size(11.5)
-                                        .color(MUTED),
+                                        .color(p.secondary),
                                 );
                             }
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -563,7 +487,7 @@ impl App {
                                     if clients == 1 { "client" } else { "clients" }
                                 ))
                                 .size(12.5)
-                                .color(MUTED),
+                                .color(p.secondary),
                             );
                         });
                     })
@@ -589,7 +513,8 @@ impl App {
     }
 
     fn activity(&self, ui: &mut Ui) {
-        ui.label(RichText::new("Events from this app session, newest first.").color(MUTED));
+        let p = Palette::of(ui);
+        ui.label(RichText::new("Events from this app session, newest first.").color(p.secondary));
         ui.add_space(14.0);
         sheet(ui, |ui| {
             ui.horizontal(|ui| {
@@ -606,7 +531,7 @@ impl App {
                             }
                         ))
                         .size(13.0)
-                        .color(MUTED),
+                        .color(p.secondary),
                     );
                 });
             });
@@ -618,12 +543,12 @@ impl App {
                     ui.painter().circle_filled(
                         rect.center(),
                         4.0,
-                        if index == 0 { TEAL } else { MUTED },
+                        if index == 0 { p.accent } else { p.secondary },
                     );
                     ui.label(
                         RichText::new(format!("{:02}:{:02}", secs / 60, secs % 60))
                             .monospace()
-                            .color(MUTED),
+                            .color(p.secondary),
                     );
                     ui.add(egui::Label::new(message).wrap());
                 });
@@ -646,11 +571,12 @@ impl App {
     /// and - when a batch is running - the queue itself, so the operator can see which network the
     /// radio is on and what is left.
     fn show_target(&mut self, ui: &mut Ui, _pick: Option<usize>) {
+        let p = Palette::of(ui);
         let groups = super::groups_of(&self.aps);
         let gi = self.sel_group.filter(|g| (*g) < groups.len());
-        ui.label(RichText::new("TARGET").size(11.0).color(MUTED));
+        ui.label(RichText::new("TARGET").size(11.0).color(p.secondary));
         let Some(gi) = gi else {
-            ui.label(RichText::new("Select a network to see its access points.").color(MUTED));
+            ui.label(RichText::new("Select a network to see its access points.").color(p.secondary));
             self.batch_and_queue(ui);
             return;
         };
@@ -658,7 +584,7 @@ impl App {
         ui.label(title(g.name(), 21.0));
 
         // --- access points of this SSID
-        ui.label(RichText::new("Access point to aim at").size(12.5).color(MUTED));
+        ui.label(RichText::new("Access point to aim at").size(12.5).color(p.secondary));
         let mut chosen: Option<usize> = None;
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
@@ -669,10 +595,10 @@ impl App {
                 let btn = Button::new(RichText::new(txt).monospace().size(12.0).color(if on {
                     Color32::WHITE
                 } else {
-                    INK
+                    p.ink
                 }))
-                .fill(if on { TEAL } else { Color32::WHITE })
-                .stroke(Stroke::new(1.0, if on { TEAL } else { BORDER }))
+                .fill(if on { BUTTON_BLUE } else { p.surface })
+                .stroke(Stroke::new(1.0, if on { p.accent } else { p.separator }))
                 .corner_radius(5);
                 if ui.add(btn).clicked() {
                     chosen = Some(k);
@@ -698,10 +624,10 @@ impl App {
             ui.label(
                 RichText::new("No client was observed on this access point in the survey window. A \
                                deauth needs a station address, so only the passive listen can run here.")
-                    .color(MUTED),
+                    .color(p.secondary),
             );
         } else {
-            ui.label(RichText::new("Station to unicast the deauth to").size(12.5).color(MUTED));
+            ui.label(RichText::new("Station to unicast the deauth to").size(12.5).color(p.secondary));
             let chosen_mac = self.deauth_client.clone();
             ScrollArea::vertical()
                 .id_salt("client_chips")
@@ -716,11 +642,11 @@ impl App {
                                 RichText::new(mac).monospace().size(12.5).color(if on {
                                     Color32::WHITE
                                 } else {
-                                    INK
+                                    p.ink
                                 }),
                             )
-                            .fill(if on { TEAL } else { Color32::WHITE })
-                            .stroke(Stroke::new(1.0, if on { TEAL } else { BORDER }))
+                            .fill(if on { BUTTON_BLUE } else { p.surface })
+                            .stroke(Stroke::new(1.0, if on { p.accent } else { p.separator }))
                             .corner_radius(5);
                             if ui.add(btn).clicked() {
                                 self.deauth_client = if on { String::new() } else { mac.clone() };
@@ -732,7 +658,7 @@ impl App {
                 ui.label(
                     RichText::new("None chosen: the first station above is used.")
                         .size(12.0)
-                        .color(MUTED),
+                        .color(p.secondary),
                 );
             }
         }
@@ -744,9 +670,10 @@ impl App {
         ui.add_enabled_ui(!busy, |ui| {
             ui.scope(|ui| {
                 let w = &mut ui.visuals_mut().widgets;
-                w.inactive.weak_bg_fill = TEAL;
+                w.inactive.weak_bg_fill = BUTTON_BLUE;
                 w.inactive.fg_stroke.color = Color32::WHITE;
-                w.hovered.weak_bg_fill = Color32::from_rgb(0, 82, 74);
+                w.hovered.weak_bg_fill = PRESSED_BLUE;
+                w.active.weak_bg_fill = PRESSED_BLUE;
                 w.inactive.bg_stroke = Stroke::NONE;
                 if ui
                     .add_sized(
@@ -781,8 +708,9 @@ impl App {
     /// marked as theirs: the survey sees neighbours' access points too, and a queued attack on those
     /// is not something a button should be able to do by accident.
     fn batch_and_queue(&mut self, ui: &mut Ui) {
+        let p = Palette::of(ui);
         ui.add_space(14.0);
-        ui.label(RichText::new("BATCH").size(11.0).color(MUTED));
+        ui.label(RichText::new("BATCH").size(11.0).color(p.secondary));
         // Counted from the job builder itself, so the number on the button is the number that will run.
         let queued_deauths = super::deauth_jobs(&self.aps, &self.owned).len();
         let marked = self.owned.len();
@@ -831,7 +759,7 @@ impl App {
                         "Each of these disconnects a station for a few seconds. Only networks you \
                          marked are listed."
                     })
-                    .color(MUTED),
+                    .color(p.secondary),
                 );
                 ScrollArea::vertical().max_height(140.0).show(ui, |ui| {
                     for j in &jobs {
@@ -852,13 +780,13 @@ impl App {
 
         if !self.queue.is_empty() {
             ui.add_space(12.0);
-            ui.label(RichText::new("QUEUE").size(11.0).color(MUTED));
+            ui.label(RichText::new("QUEUE").size(11.0).color(p.secondary));
             for (n, (job, st)) in self.queue.iter().enumerate() {
                 let (glyph, colour) = match st {
-                    super::JobState::Pending => ("·", MUTED),
-                    super::JobState::Running => ("▶", TEAL),
-                    super::JobState::Done => ("✓", Color32::from_rgb(0, 110, 80)),
-                    super::JobState::Failed => ("!", Color32::from_rgb(176, 58, 46)),
+                    super::JobState::Pending => ("·", p.secondary),
+                    super::JobState::Running => ("▶", p.accent),
+                    super::JobState::Done => ("✓", p.success),
+                    super::JobState::Failed => ("!", p.error),
                 };
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(glyph).color(colour));
@@ -866,22 +794,20 @@ impl App {
                         RichText::new(format!("{:>2}. {}", n + 1, job.label))
                             .monospace()
                             .size(12.0)
-                            .color(if st == &super::JobState::Running { INK } else { MUTED }),
+                            .color(if st == &super::JobState::Running { p.ink } else { p.secondary }),
                     );
                 });
             }
         }
     }
     fn settings(&mut self, ui: &mut Ui) {
+        let p = Palette::of(ui);
         ui.label(
             RichText::new("Preferences for this session. Changes take effect on the next job.")
-                .color(MUTED),
+                .color(p.secondary),
         );
         ui.add_space(12.0);
-        ui.horizontal(|ui| {
-            ui.selectable_value(&mut self.advanced_settings, false, "General");
-            ui.selectable_value(&mut self.advanced_settings, true, "Advanced");
-        });
+        segmented(ui, &mut self.advanced_settings, &[(false, "General"), (true, "Advanced")]);
         ui.add_space(8.0);
         if !self.advanced_settings {
             sheet(ui, |ui| {
@@ -893,8 +819,7 @@ impl App {
                     "Radio backend",
                     "This Mac drives the MT7612U with the userspace mt76x2u driver: no VM, no root. PMKID stays on the guest.",
                     |ui, _id| {
-                        ui.selectable_value(&mut self.native, true, "This Mac");
-                        ui.selectable_value(&mut self.native, false, "Kali guest");
+                        segmented(ui, &mut self.native, &[(true, "This Mac"), (false, "Kali guest")]);
                     },
                 );
                 if self.native {
@@ -912,7 +837,7 @@ impl App {
                             "Native mode runs the wifi-audit binary on this Mac. If a job reports \
                              \u{201c}Access denied\u{201d}, another driver owns the card \u{2013} see Local USB diagnostics below.",
                         )
-                        .color(MUTED)
+                        .color(p.secondary)
                         .size(13.0),
                     );
                 } else {
@@ -1029,17 +954,34 @@ impl App {
     }
 }
 
+fn segmented<T: Copy + PartialEq>(ui: &mut Ui, value: &mut T, choices: &[(T, &str)]) {
+    let p = Palette::of(ui);
+    Frame::new()
+        .fill(p.chrome)
+        .corner_radius(7)
+        .inner_margin(2)
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            ui.visuals_mut().selection.bg_fill = p.surface;
+            ui.visuals_mut().selection.stroke = Stroke::new(1.0, p.ink);
+            ui.horizontal(|ui| {
+                for &(choice, label) in choices {
+                    ui.selectable_value(value, choice, label);
+                }
+            });
+        });
+}
+
 fn title(text: &str, size: f32) -> RichText {
-    RichText::new(text)
-        .font(FontId::new(size, egui::FontFamily::Name("headings".into())))
-        .color(INK)
+    RichText::new(text).font(FontId::new(size, egui::FontFamily::Name("headings".into())))
 }
 
 fn sheet(ui: &mut Ui, body: impl FnOnce(&mut Ui)) {
+    let p = Palette::of(ui);
     Frame::new()
         .inner_margin(20)
-        .fill(Color32::WHITE)
-        .stroke(Stroke::new(1.0, BORDER))
+        .fill(p.surface)
+        .stroke(Stroke::new(1.0, p.separator))
         .corner_radius(10)
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -1048,10 +990,11 @@ fn sheet(ui: &mut Ui, body: impl FnOnce(&mut Ui)) {
 }
 
 fn setting_row(ui: &mut Ui, name: &str, hint: &str, mut control: impl FnMut(&mut Ui, egui::Id)) {
+    let p = Palette::of(ui);
     let width = ui.available_width();
     let label = |ui: &mut Ui| {
         let id = ui.label(title(name, 15.0)).id;
-        ui.label(RichText::new(hint).size(13.0).color(MUTED));
+        ui.label(RichText::new(hint).size(13.0).color(p.secondary));
         id
     };
     if width < 465.0 {
@@ -1108,13 +1051,13 @@ fn signal_level(dbm: Option<i64>) -> u8 {
 /// Four ascending bars, filled up to the level. The dBm number stays printed next to them: this is an
 /// instrument, and the glyph is a convenience, not a replacement for the measurement.
 fn paint_signal(ui: &mut Ui, dbm: Option<i64>) {
+    let p = Palette::of(ui);
     let (rect, _) = ui.allocate_exact_size(egui::vec2(22.0, 14.0), egui::Sense::hover());
     let level = signal_level(dbm);
     for i in 0..4u8 {
         let h = 3.0 + f32::from(i) * 3.0;
         let x = rect.left() + f32::from(i) * 5.5;
         let r = egui::Rect::from_min_max(egui::pos2(x, rect.bottom() - h), egui::pos2(x + 4.0, rect.bottom()));
-        ui.painter().rect_filled(r, 1.0, if i < level { TEAL } else { BORDER });
+        ui.painter().rect_filled(r, 1.0, if i < level { p.accent } else { p.separator });
     }
 }
-

@@ -1,13 +1,11 @@
 mod catalog;
 mod policy;
 
-use super::{MUTED, TEAL, sheet, title};
+use super::{Palette, segmented, sheet, title};
 use catalog::{Entry, catalog_path, file_status};
-use eframe::egui::{self, Color32, RichText, TextEdit, Ui};
+use eframe::egui::{self, RichText, TextEdit, Ui};
 use policy::{Policy, Spaces};
 use std::{collections::BTreeSet, path::PathBuf};
-
-const ERROR: Color32 = Color32::from_rgb(154, 56, 42);
 
 #[derive(Default)]
 struct Draft {
@@ -81,6 +79,7 @@ impl AuditTools {
     }
 
     pub(super) fn policy_page(&mut self, ui: &mut Ui) {
+        let p = Palette::of(ui);
         description(
             ui,
             "Check a sample against the rules used by your organization.",
@@ -99,13 +98,15 @@ impl AuditTools {
             ui.add_space(2.0);
             ui.horizontal_wrapped(|ui| {
                 ui.label("Whitespace");
-                for (mode, label) in [
-                    (Spaces::Allow, "Allow"),
-                    (Spaces::Require, "Require"),
-                    (Spaces::Block, "Disallow"),
-                ] {
-                    ui.selectable_value(&mut self.policy.spaces, mode, label);
-                }
+                segmented(
+                    ui,
+                    &mut self.policy.spaces,
+                    &[
+                        (Spaces::Allow, "Allow"),
+                        (Spaces::Require, "Require"),
+                        (Spaces::Block, "Disallow"),
+                    ],
+                );
             });
             ui.label("Required characters");
             ui.horizontal_wrapped(|ui| {
@@ -119,7 +120,7 @@ impl AuditTools {
         section(ui, "Test a sample", |ui| {
             let label = ui.label(
                 RichText::new("Use a synthetic example. Length is counted in Unicode code points.")
-                    .color(MUTED),
+                    .color(p.secondary),
             );
             ui.add_sized(
                 [ui.available_width(), 38.0],
@@ -142,7 +143,7 @@ impl AuditTools {
                     })
                     .strong()
                     .size(18.0)
-                    .color(if passes { TEAL } else { ERROR }),
+                    .color(if passes { p.success } else { p.error }),
                 );
                 if ui.button("Clear sample").clicked() {
                     self.sample.clear();
@@ -152,9 +153,9 @@ impl AuditTools {
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new(if ok { "Pass" } else { "Fail" }).color(if ok {
-                            TEAL
+                            p.success
                         } else {
-                            ERROR
+                            p.error
                         }),
                     );
                     ui.label(label);
@@ -164,6 +165,7 @@ impl AuditTools {
     }
 
     pub(super) fn catalog_page(&mut self, ui: &mut Ui) {
+        let p = Palette::of(ui);
         description(ui, "Organize local file references with tags.");
         let all_tags: BTreeSet<_> = self
             .entries
@@ -199,7 +201,7 @@ impl AuditTools {
                 });
         });
         if let Some(msg) = &self.notice {
-            ui.label(RichText::new(msg).color(ERROR));
+            ui.label(RichText::new(msg).color(p.error));
         }
         if self.draft.is_some() {
             self.editor(ui);
@@ -228,9 +230,9 @@ impl AuditTools {
                 );
                 ui.label(RichText::new(self.statuses[i]).color(
                     if self.statuses[i] == "Available" {
-                        TEAL
+                        p.success
                     } else {
-                        ERROR
+                        p.error
                     },
                 ));
                 if ui
@@ -243,7 +245,7 @@ impl AuditTools {
             ui.label(
                 RichText::new(entry.path.display().to_string())
                     .monospace()
-                    .color(MUTED),
+                    .color(p.secondary),
             );
             if !entry.tags.is_empty() {
                 ui.label(entry.tags.join("  ·  "));
@@ -327,7 +329,8 @@ impl AuditTools {
 }
 
 fn description(ui: &mut Ui, text: &str) {
-    ui.label(RichText::new(text).color(MUTED));
+    let p = Palette::of(ui);
+    ui.label(RichText::new(text).color(p.secondary));
     ui.add_space(8.0);
 }
 

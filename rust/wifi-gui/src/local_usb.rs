@@ -185,7 +185,7 @@ impl Check {
 
         match &report.adapters {
             Ok(0) => ui.colored_label(
-                egui::Color32::from_rgb(153, 27, 27),
+                ui.visuals().error_fg_color,
                 "MT7612U (0e8d:7612) is not on the USB bus - plug it in (a shared hub drops it; use a direct port).",
             ),
             Ok(n) => ui.label(format!("MT7612U (0e8d:7612) visible on USB · {n} detected")),
@@ -194,13 +194,13 @@ impl Check {
         match &report.uwifi {
             Some(p) => ui.label(format!("Userspace driver: {}", p.display())),
             None => ui.colored_label(
-                egui::Color32::from_rgb(153, 27, 27),
+                ui.visuals().error_fg_color,
                 "uwifi not found - set UWIFI_BIN, or build it inside the Kismet tree.",
             ),
         };
         match &report.holder {
             Some(l) => ui.colored_label(
-                egui::Color32::from_rgb(180, 83, 9),
+                ui.visuals().warn_fg_color,
                 format!("Card is held by another driver: {l}. Stop it before a native job can run."),
             ),
             None => ui.label("Card is free (no mt76wland or Kismet instance found)."),
@@ -215,7 +215,7 @@ impl Check {
             ui.label("tshark, hcxpcapngtool and hashcat are present.");
         } else {
             ui.colored_label(
-                egui::Color32::from_rgb(180, 83, 9),
+                ui.visuals().warn_fg_color,
                 format!("Missing: {}. brew install wireshark hcxtools hashcat", missing.join(", ")),
             );
         }
