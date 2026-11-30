@@ -974,7 +974,11 @@ pub fn explain_join_traffic(t: &JoinTraffic, ft: &FtEvidence) -> String {
                 ft.ft_frames, ft.readable, ft.readable - ft.ft_frames, pmkid_note
             );
         }
-        if ft.ft_frames > 0 || ft.readable < ft.joins() {
+        // The same minimum sample applies to BOTH verdicts. Absence of an FTIE in one readable frame
+        // is not proof that the network does not fast-transition: one frame is what an attacker can
+        // forge and what a lossy window can lose, and the sentence below sends the operator to widen
+        // a listen on the strength of it.
+        if ft.ft_frames > 0 || ft.readable < ft.joins() || ft.readable < 2 {
             // partial evidence: too few readable frames to call it, or some joins unreadable
             return format!(
                 "{} of {} association requests were readable and {} carried a fast-transition element, \
@@ -2798,6 +2802,23 @@ mod tests {
         let thin_msg = explain_join_traffic(&ft, &thin);
         assert!(thin_msg.contains("too thin a sample"), "{thin_msg}");
         assert!(!thin_msg.contains("will not yield a 22000"), "{thin_msg}");
+
+        // One readable join with no FTIE must NOT produce the definitive absence verdict: the sample
+        // gate has to be symmetric, or a single forged or single surviving frame decides it.
+        let one = FtEvidence { assoc: 1, reassoc: 0, readable: 1, ..Default::default() };
+        let thin_absent = explain_join_traffic(
+            &JoinTraffic { eapol: 0, auth: 0, reassoc: 1 }, &one);
+        assert!(thin_absent.contains("too thin a sample"), "{thin_absent}");
+        assert!(
+            !thin_absent.contains("802.11r is not the reason"),
+            "a one-frame sample cannot carry that sentence: {thin_absent}"
+        );
+        // Two readable joins, neither with FT, is the smallest sample the verdict is allowed for.
+        let two = FtEvidence { assoc: 2, reassoc: 0, readable: 2, ..Default::default() };
+        assert!(explain_join_traffic(
+            &JoinTraffic { eapol: 0, auth: 0, reassoc: 2 }, &two
+        )
+        .contains("802.11r is not the reason"));
 
         // join counts with no readable request: honest about not knowing
         let blind = explain_join_traffic(&ft, &FtEvidence::default());

@@ -119,13 +119,36 @@ fn default_captures_dir() -> String {
     .to_string()
 }
 
-/// Create a directory for captures and force it private. `create_dir_all` applies the mode only to
-/// the components it creates and masks it with umask, so the mode is set again after the fact.
+/// Create the capture directory if it is missing, and never modify one that already exists.
+///
+/// `create_dir_all` + `set_permissions` on a path the operator typed is unsafe in two ways: chmod
+/// follows a symlinked leaf, so a link to some other directory gets THAT repermissioned, and forcing
+/// 0700 over a pre-existing world-writable directory hides the fact that the chosen location is not
+/// safe for captures. wifi-audit refuses such a directory; the panel must not silently fix it first.
+/// So an existing directory is accepted untouched and left to the tool's own check.
 fn ensure_private_dir(p: &str) -> Result<(), String> {
     let path = PathBuf::from(p);
-    std::fs::create_dir_all(&path).map_err(|e| format!("cannot create {}: {e}", path.display()))?;
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))
-        .map_err(|e| format!("cannot set 0700 on {}: {e}", path.display()))
+    match std::fs::symlink_metadata(&path) {
+        Ok(md) => {
+            if md.file_type().is_symlink() {
+                return Err(format!("'{}' is a symlink", path.display()));
+            }
+            if !md.is_dir() {
+                return Err(format!("'{}' is not a directory", path.display()));
+            }
+            Ok(())
+        }
+        Err(_) => {
+            std::fs::create_dir_all(&path).map_err(|e| format!("cannot create {}: {e}", path.display()))?;
+            // We created it, so its mode is ours to set. Verified as a real directory first.
+            let md = std::fs::symlink_metadata(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            if md.file_type().is_symlink() || !md.is_dir() {
+                return Err(format!("{} was not created as a real directory", path.display()));
+            }
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))
+                .map_err(|e| format!("cannot set 0700 on {}: {e}", path.display()))
+        }
+    }
 }
 
 /// Which of the two local paths a native folder/file picker is answering for. Carried with the
@@ -1191,6 +1214,46 @@ mod tests {
         assert_eq!(mode, 0o700, "a directory holding .22000 digests cannot be group-readable");
         ensure_private_dir(&deep.display().to_string()).expect("an existing directory is not an error");
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn the_panel_leaves_an_existing_capture_directory_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!("wg-ensure-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        // A directory that already exists is not the panel's to repermission: wifi-audit refuses
+        // unsafe locations, and silently chmodding them first would hide the reason.
+        let shared = base.join("shared");
+        std::fs::create_dir(&shared).unwrap();
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o777)).unwrap();
+        ensure_private_dir(&shared.display().to_string()).expect("it exists and is a directory");
+        assert_eq!(
+            std::fs::metadata(&shared).unwrap().permissions().mode() & 0o777,
+            0o777,
+            "the panel chmodded a directory it did not create"
+        );
+
+        // A symlinked leaf is refused outright - chmod follows links, and the panel has no business
+        // reaching outside the path it was given.
+        let victim = base.join("victim");
+        std::fs::create_dir(&victim).unwrap();
+        std::fs::set_permissions(&victim, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let link = base.join("link");
+        std::os::unix::fs::symlink(&victim, &link).unwrap();
+        assert!(ensure_private_dir(&link.display().to_string()).is_err());
+        assert_eq!(
+            std::fs::metadata(&victim).unwrap().permissions().mode() & 0o777,
+            0o755,
+            "the chmod went through the symlink"
+        );
+
+        // A missing path is still created, private.
+        let fresh = base.join("Application Support/Wi-Fi Audit/Captures");
+        ensure_private_dir(&fresh.display().to_string()).expect("creates the chain");
+        assert_eq!(std::fs::metadata(&fresh).unwrap().permissions().mode() & 0o777, 0o700);
+        std::fs::remove_dir_all(&base).ok();
     }
 
     #[test]

@@ -580,17 +580,74 @@ pub fn default_out() -> PathBuf {
     }
 }
 
-/// Create the output directory if it is not there yet, and make sure the mode is what we promised.
-/// A failure here is not fatal on its own: the directory may already exist and be unwritable, which
-/// `check_outdir` and the first write will report with more detail than this can.
+/// Create the capture directory if it is not there yet, WITHOUT ever changing a directory that
+/// already existed.
+///
+/// The first version did `create_dir_all` then `set_permissions(0700)` on an operator-supplied path,
+/// before any validation. Two ways that is worse than the bug it was fixing:
+///
+/// * `set_permissions` follows symlinks, so a `--out` whose leaf is a link to some other directory
+///   gets THAT directory chmodded - the tool would be reaching outside the path it was given, through
+///   a link it never checked, and had no business changing anything it did not create.
+/// * Silently forcing 0700 on a pre-existing world-writable directory makes the `check_outdir`
+///   refusal disappear. The operator would never learn that the location they chose is unsafe; the
+///   tool would just quietly rearrange somebody's permissions and carry on.
+///
+/// So: validate first, create only what is missing, one component at a time, refusing a symlink or a
+/// foreign-writable component at each step, and never touch the mode of something that already
+/// existed - `check_outdir` judges that, and refuses it if it is wrong.
 pub fn ensure_out(dir: &Path) -> Result<(), String> {
-    DirBuilder::new().recursive(true).mode(0o700).create(dir)
-        .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-    // create() does not apply the mode to directories it had to create when they already existed, and
-    // umask applies to the ones it did create, so set it explicitly. The captures in here become
-    // crackable digests; group- or world-readable is not acceptable.
-    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
-        .map_err(|e| format!("cannot set 0700 on {}: {e}", dir.display()))
+    // Already there: not ours to modify. check_outdir judges its ownership and mode next.
+    match fs::symlink_metadata(dir) {
+        Ok(md) => {
+            if md.file_type().is_symlink() {
+                return Err(format!("'{}' is a symlink", dir.display()));
+            }
+            if !md.is_dir() {
+                return Err(format!("'{}' is not a directory", dir.display()));
+            }
+            return Ok(());
+        }
+        Err(_) => {}
+    }
+    // Find how much of the path is missing, refusing a symlink anywhere along the existing part.
+    let mut missing: Vec<PathBuf> = Vec::new();
+    let mut cur = dir.to_path_buf();
+    loop {
+        let parent = match cur.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+            _ => return Err(format!("cannot find an existing parent of {}", dir.display())),
+        };
+        match fs::symlink_metadata(&cur) {
+            Ok(md) if md.is_dir() && !md.file_type().is_symlink() => break,
+            Ok(md) if md.file_type().is_symlink() => {
+                return Err(format!("{} is a symlink, not a directory", cur.display()));
+            }
+            Ok(_) => return Err(format!("{} exists and is not a directory", cur.display())),
+            Err(_) => {
+                missing.push(cur.clone());
+                cur = parent;
+            }
+        }
+    }
+    // The existing part must be safe to create underneath: a component writable by anyone else lets
+    // another user swap the directory we are about to make for a symlink or a link of their own.
+    check_private_ancestry(&cur).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    // Create the missing components from the top down, each non-recursively, then force the mode on
+    // the leaf - and only the leaf, and only because we just made it.
+    for comp in missing.iter().rev() {
+        DirBuilder::new().mode(0o700).create(comp)
+            .map_err(|e| format!("cannot create {}: {e}", comp.display()))?;
+        // mkdir's mode is masked by umask, so set it explicitly on what we created. Re-read with
+        // symlink_metadata first: if the entry is no longer the directory we made, stop.
+        let md = fs::symlink_metadata(comp).map_err(|e| format!("{}: {e}", comp.display()))?;
+        if md.file_type().is_symlink() || !md.is_dir() {
+            return Err(format!("{} was not created as a real directory", comp.display()));
+        }
+        fs::set_permissions(comp, fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("cannot set 0700 on {}: {e}", comp.display()))?;
+    }
+    Ok(())
 }
 
 /// Is this directory safe for root to write credential material into?
@@ -2006,6 +2063,45 @@ mod tests {
         assert!(write_secure(&p, b"other").is_err());
         assert_eq!(fs::read_to_string(&p).unwrap(), "secret");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn creating_the_capture_dir_never_modifies_a_directory_that_already_existed() {
+        // The bug this guards: create_dir_all + set_permissions on an operator-supplied path, run
+        // BEFORE check_outdir. That chmods through a symlinked leaf and silently "fixes" an unsafe
+        // location instead of refusing it.
+        use std::os::unix::fs::PermissionsExt;
+        let base = test_base().join(format!("wa-ensure-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        DirBuilder::new().recursive(true).mode(0o700).create(&base).unwrap();
+
+        // 1. A missing nested path is created, and the leaf is 0700 whatever the umask said.
+        let fresh = base.join("Application Support/Wi-Fi Audit/Captures");
+        ensure_out(&fresh).expect("must create the chain");
+        let m = fs::metadata(&fresh).unwrap().permissions().mode() & 0o777;
+        assert_eq!(m, 0o700, "a directory we created is ours to make private");
+        ensure_out(&fresh).expect("an existing directory is not an error");
+
+        // 2. An existing world-writable directory is LEFT ALONE - and then refused. Silently
+        //    repermissioning it would erase the very signal check_outdir exists to report.
+        let unsafe_dir = base.join("shared");
+        DirBuilder::new().mode(0o777).create(&unsafe_dir).unwrap();
+        fs::set_permissions(&unsafe_dir, fs::Permissions::from_mode(0o777)).unwrap();
+        ensure_out(&unsafe_dir).expect("it exists and is a directory");
+        let after = fs::metadata(&unsafe_dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(after, 0o777, "ensure_out must not repair a location it did not create");
+        assert!(check_outdir(&unsafe_dir).is_err(), "and the refusal must still happen");
+
+        // 3. A symlinked leaf is refused, and what it points at keeps its own mode.
+        let victim = base.join("victim");
+        DirBuilder::new().mode(0o755).create(&victim).unwrap();
+        fs::set_permissions(&victim, fs::Permissions::from_mode(0o755)).unwrap();
+        let link = base.join("captures-link");
+        std::os::unix::fs::symlink(&victim, &link).unwrap();
+        assert!(ensure_out(&link).is_err(), "a symlink is not a capture directory");
+        let v = fs::metadata(&victim).unwrap().permissions().mode() & 0o777;
+        assert_eq!(v, 0o755, "chmod followed the link - the tool reached outside its path");
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
