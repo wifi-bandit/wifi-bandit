@@ -27,13 +27,19 @@
 
 use eframe::egui;
 use std::io::Write;
-#[cfg(unix)]
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
-use std::path::Path;
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::thread;
-use std::{env, path::PathBuf};
+use std::env;
+// Used by the tests to set directory modes; the bin build does not compile #[cfg(test)] code.
+#[cfg(unix)]
+#[allow(unused_imports)]
+use std::os::unix::fs::PermissionsExt;
+// The path rules live in wifi-audit's library target on purpose: the panel and the tool must give
+// the same answer to "is this a safe place for a capture", and a second copy is how they stop doing
+// that. See wifi-audit/src/paths.rs.
+use wifi_audit::paths::{default_out, ensure_out};
 
 mod interface;
 #[cfg(target_os = "macos")]
@@ -101,128 +107,18 @@ fn default_audit_local() -> String {
     "wifi-audit".to_string()
 }
 
-/// Where captures go. macOS keeps per-application data under `~/Library/Application Support/<app>`,
-/// and this tool's output is the most sensitive file the app owns: a `.22000` is a crackable digest.
-/// It used to be an empty field, which pushed the first run onto whatever the CLI default was and
-/// made a typed `/tmp` path look like a bug in the app when the tool correctly refused a
-/// world-writable directory. Now the app picks the standard place and creates it.
-fn default_captures_dir() -> String {
-    let home = PathBuf::from(env::var("HOME").unwrap_or_else(|_| ".".into()));
-    if cfg!(target_os = "macos") {
-        home.join("Library")
-            .join("Application Support")
-            .join("Wi-Fi Audit")
-            .join("Captures")
-    } else {
-        home.join("captures")
-    }
-    .display()
-    .to_string()
-}
-
-/// Create the capture directory if it is missing, and never modify one that already exists.
-///
-/// `create_dir_all` + `set_permissions` on a path the operator typed is unsafe in two ways: chmod
-/// follows a symlinked leaf, so a link to some other directory gets THAT repermissioned, and forcing
-/// 0700 over a pre-existing world-writable directory hides the fact that the chosen location is not
-/// safe for captures. wifi-audit refuses such a directory; the panel must not silently fix it first.
-/// So an existing directory is accepted untouched and left to the tool's own check.
-fn ensure_private_dir(p: &str) -> Result<(), String> {
-    let path = PathBuf::from(p);
-    match std::fs::symlink_metadata(&path) {
-        Ok(md) => {
-            if md.file_type().is_symlink() {
-                return Err(format!("'{}' is a symlink", path.display()));
-            }
-            if !md.is_dir() {
-                return Err(format!("'{}' is not a directory", path.display()));
-            }
-            Ok(())
-        }
-        Err(_) => create_private(&path),
-    }
-}
-
-/// Create the missing tail of a path, one component at a time, refusing to build underneath
-/// anything another user could write into.
-///
-/// This is deliberately the same shape as wifi-audit's `ensure_out`. The two programs used to
-/// diverge here - the panel called `create_dir_all`, which creates whatever it is told without
-/// asking who owns the directories it passes through - and a safety gate that exists in one binary
-/// and not the other is not a gate. The rule: the chain that is checked and the chain that is used
-/// must be the same string, so creation starts from the canonicalized existing prefix.
-fn create_private(path: &Path) -> Result<(), String> {
-    let mut missing: Vec<PathBuf> = Vec::new();
-    let mut cur = path.to_path_buf();
-    loop {
-        let parent = match cur.parent() {
-            Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
-            _ => return Err(format!("cannot find an existing parent of {}", path.display())),
-        };
-        match std::fs::symlink_metadata(&cur) {
-            Ok(md) if md.is_dir() && !md.file_type().is_symlink() => break,
-            Ok(md) if md.file_type().is_symlink() => {
-                return Err(format!("{} is a symlink, not a directory", cur.display()));
-            }
-            Ok(_) => return Err(format!("{} exists and is not a directory", cur.display())),
-            Err(_) => {
-                missing.push(cur.clone());
-                cur = parent;
-            }
-        }
-    }
-    // Every directory we are about to write into, all the way up, must be ours or root's and not
-    // writable by anybody else. `/private/tmp` fails this, which is the point.
-    let me = uid();
-    let mut up: Option<&Path> = Some(cur.as_path());
-    while let Some(d) = up {
-        let md = std::fs::metadata(d).map_err(|e| format!("cannot stat {}: {e}", d.display()))?;
-        if !md.is_dir() {
-            return Err(format!("{} is not a directory", d.display()));
-        }
-        if md.mode() & 0o022 != 0 {
-            return Err(format!(
-                "{} is writable beyond its owner (mode {:o}) - not a safe place for captures",
-                d.display(),
-                md.mode() & 0o777
-            ));
-        }
-        if md.uid() != 0 && md.uid() != me {
-            return Err(format!("{} is owned by uid {}, not by you", d.display(), md.uid()));
-        }
-        up = d.parent();
-    }
-    let mut built = std::fs::canonicalize(&cur).map_err(|e| format!("{}: {e}", cur.display()))?;
-    for comp in missing.iter().rev() {
-        let name = comp.file_name().ok_or_else(|| format!("{} has no name", comp.display()))?;
-        built = built.join(name);
-        std::fs::DirBuilder::new().mode(0o700).create(&built)
-            .map_err(|e| format!("cannot create {}: {e}", built.display()))?;
-        let md = std::fs::symlink_metadata(&built).map_err(|e| format!("{}: {e}", built.display()))?;
-        if md.file_type().is_symlink() || !md.is_dir() {
-            return Err(format!("{} was not created as a real directory", built.display()));
-        }
-        std::fs::set_permissions(&built, std::fs::Permissions::from_mode(0o700))
-            .map_err(|e| format!("cannot set 0700 on {}: {e}", built.display()))?;
-        built = std::fs::canonicalize(&built).map_err(|e| format!("{}: {e}", built.display()))?;
-    }
-    Ok(())
-}
-
-/// The uid this process runs as. The panel never runs as root, so the only question a path check can
-/// ask is whether a directory belongs to the operator - and answering it with the pid, as a first
-/// draft here did, silently compares the wrong numbers and rejects almost everything.
-fn uid() -> u32 {
-    // SAFETY: getuid() takes no arguments and cannot fail.
-    unsafe { libc::getuid() }
-}
-
 /// Which of the two local paths a native folder/file picker is answering for. Carried with the
 /// result because the picker runs on its own thread and the user may have moved on.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Pick {
     OutDir,
     Wordlist,
+}
+
+/// The standard capture location as a display string. The path rules themselves live in the
+/// wifi-audit library so the panel cannot drift from the tool.
+fn default_captures_dir() -> String {
+    default_out().display().to_string()
 }
 
 /// Validate the two free-text fields the native path forwards to a non-shell execve. Neither goes/// through a shell here, but both end up as argv of a privileged-ish radio tool, so keep them to a
@@ -781,7 +677,7 @@ impl Default for App {
         // (a read-only home, an existing file in the way) is reported once, in plain sight, instead
         // of arriving as a radio job that died before it touched the air.
         let note = if app.native {
-            match ensure_private_dir(&app.local_out) {
+            match ensure_out(&PathBuf::from(&app.local_out)) {
                 Ok(()) => format!("Captures: {}", app.local_out),
                 Err(e) => format!("warning: {e} - set another output directory in Settings"),
             }
@@ -924,7 +820,7 @@ impl App {
                         }
                         match which {
                             Pick::OutDir => {
-                                match ensure_private_dir(&path) {
+                                match ensure_out(&PathBuf::from(&path)) {
                                     Ok(()) => {
                                         self.local_out.clone_from(&path);
                                         self.push(format!("Captures: {path}"));
@@ -1264,10 +1160,10 @@ mod tests {
         let root = std::env::temp_dir().join(format!("wg-captures-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let deep = root.join("Application Support/Wi-Fi Audit/Captures");
-        ensure_private_dir(&deep.display().to_string()).expect("must create the whole chain");
+        ensure_out(&deep).expect("must create the whole chain");
         let mode = std::fs::metadata(&deep).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o700, "a directory holding .22000 digests cannot be group-readable");
-        ensure_private_dir(&deep.display().to_string()).expect("an existing directory is not an error");
+        ensure_out(&deep).expect("an existing directory is not an error");
         std::fs::remove_dir_all(&root).ok();
     }
 
@@ -1283,7 +1179,7 @@ mod tests {
         let shared = base.join("shared");
         std::fs::create_dir(&shared).unwrap();
         std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o777)).unwrap();
-        ensure_private_dir(&shared.display().to_string()).expect("it exists and is a directory");
+        ensure_out(&shared).expect("it exists and is a directory");
         assert_eq!(
             std::fs::metadata(&shared).unwrap().permissions().mode() & 0o777,
             0o777,
@@ -1297,7 +1193,7 @@ mod tests {
         std::fs::set_permissions(&victim, std::fs::Permissions::from_mode(0o755)).unwrap();
         let link = base.join("link");
         std::os::unix::fs::symlink(&victim, &link).unwrap();
-        assert!(ensure_private_dir(&link.display().to_string()).is_err());
+        assert!(ensure_out(&link).is_err());
         assert_eq!(
             std::fs::metadata(&victim).unwrap().permissions().mode() & 0o777,
             0o755,
@@ -1306,7 +1202,7 @@ mod tests {
 
         // A missing path is still created, private.
         let fresh = base.join("Application Support/Wi-Fi Audit/Captures");
-        ensure_private_dir(&fresh.display().to_string()).expect("creates the chain");
+        ensure_out(&fresh).expect("creates the chain");
         assert_eq!(std::fs::metadata(&fresh).unwrap().permissions().mode() & 0o777, 0o700);
         std::fs::remove_dir_all(&base).ok();
     }
@@ -1325,7 +1221,7 @@ mod tests {
         std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o777)).unwrap();
 
         let target = shared.join("Wi-Fi Audit/Captures");
-        let e = ensure_private_dir(&target.display().to_string())
+        let e = ensure_out(&target)
             .expect_err("must not build under a directory anyone can write into");
         assert!(e.contains("writable beyond its owner"), "{e}");
         assert!(

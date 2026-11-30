@@ -41,6 +41,9 @@
 
 use std::collections::BTreeSet;
 use std::env;
+// DirBuilder is used only by the test module; the bin build does not compile #[cfg(test)] code,
+// so it warns there. Same reason as the PermissionsExt allow below.
+#[allow(unused_imports)]
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, Write};
 // PermissionsExt is used only by the test module (Permissions::from_mode); cargo build
@@ -51,6 +54,13 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread::sleep;
 use std::time::Duration;
+
+/// Path safety lives in the library target so `wifi-gui` applies the identical rules; see
+/// `src/paths.rs` for why a gate duplicated across two binaries is the bug that motivated it.
+/// Re-exported at the crate root because `native.rs` and the test module both reach these by name.
+pub use wifi_audit::paths::{
+    check_lexical_ancestry, check_outdir, check_private_ancestry, default_out, ensure_out, uid,
+};
 
 mod native;
 
@@ -561,181 +571,6 @@ pub fn write_secure(path: &Path, bytes: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-/// Where captures go when the operator did not say. macOS keeps per-application data under
-/// `~/Library/Application Support/<app>`; putting them in `~/captures` scatters a security tool's
-/// most sensitive output into the home directory, where the user neither expects nor looks for it.
-///
-/// The directory is created (0700) by `ensure_out` before anything is written to it. It did not used
-/// to be, and the failure that produced was reported as `refusing --out: '…' is not a directory`:
-/// accurate about the filesystem, useless as an instruction.
-pub fn default_out() -> PathBuf {
-    let home = PathBuf::from(env::var("HOME").unwrap_or_else(|_| ".".into()));
-    if env::consts::OS == "macos" {
-        home.join("Library")
-            .join("Application Support")
-            .join("Wi-Fi Audit")
-            .join("Captures")
-    } else {
-        home.join("captures")
-    }
-}
-
-/// Create the capture directory if it is not there yet, WITHOUT ever changing a directory that
-/// already existed.
-///
-/// The first version did `create_dir_all` then `set_permissions(0700)` on an operator-supplied path,
-/// before any validation. Two ways that is worse than the bug it was fixing:
-///
-/// * `set_permissions` follows symlinks, so a `--out` whose leaf is a link to some other directory
-///   gets THAT directory chmodded - the tool would be reaching outside the path it was given, through
-///   a link it never checked, and had no business changing anything it did not create.
-/// * Silently forcing 0700 on a pre-existing world-writable directory makes the `check_outdir`
-///   refusal disappear. The operator would never learn that the location they chose is unsafe; the
-///   tool would just quietly rearrange somebody's permissions and carry on.
-///
-/// So: validate first, create only what is missing, one component at a time, refusing a symlink or a
-/// foreign-writable component at each step, and never touch the mode of something that already
-/// existed - `check_outdir` judges that, and refuses it if it is wrong.
-pub fn ensure_out(dir: &Path) -> Result<(), String> {
-    // Already there: not ours to modify. check_outdir judges its ownership and mode next.
-    match fs::symlink_metadata(dir) {
-        Ok(md) => {
-            if md.file_type().is_symlink() {
-                return Err(format!("'{}' is a symlink", dir.display()));
-            }
-            if !md.is_dir() {
-                return Err(format!("'{}' is not a directory", dir.display()));
-            }
-            return Ok(());
-        }
-        Err(_) => {}
-    }
-    // Find how much of the path is missing, refusing a symlink anywhere along the existing part.
-    let mut missing: Vec<PathBuf> = Vec::new();
-    let mut cur = dir.to_path_buf();
-    loop {
-        let parent = match cur.parent() {
-            Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
-            _ => return Err(format!("cannot find an existing parent of {}", dir.display())),
-        };
-        match fs::symlink_metadata(&cur) {
-            Ok(md) if md.is_dir() && !md.file_type().is_symlink() => break,
-            Ok(md) if md.file_type().is_symlink() => {
-                return Err(format!("{} is a symlink, not a directory", cur.display()));
-            }
-            Ok(_) => return Err(format!("{} exists and is not a directory", cur.display())),
-            Err(_) => {
-                missing.push(cur.clone());
-                cur = parent;
-            }
-        }
-    }
-    // The existing part must be safe to create underneath: a component writable by anyone else lets
-    // another user swap the directory we are about to make for a symlink or a link of their own.
-    //
-    // TWO chains are checked, because they are not the same set of directories.
-    // `check_private_ancestry` canonicalizes first, so it inspects the RESOLVED chain - and on macOS
-    // `/var` and `/etc` are links, so that is the right thing to judge for permissions. But creation
-    // happens along the LEXICAL path, which can pass through a directory owned by somebody else,
-    // mode 777, on its way to the symlink that resolves into a private place. Checking only the
-    // resolved chain would let the tool create underneath that directory anyway.
-    check_private_ancestry(&cur).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-    check_lexical_ancestry(&cur).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-    // Create from the canonicalized prefix, not from the operator's string: the chain that was
-    // checked and the chain that is used have to be the same chain.
-    let base = fs::canonicalize(&cur).map_err(|e| format!("{}: {e}", cur.display()))?;
-    let names: Vec<&std::ffi::OsStr> = missing
-        .iter()
-        .rev()
-        .filter_map(|p| p.file_name())
-        .collect();
-    if names.len() != missing.len() {
-        return Err(format!("{} has a component with no name", dir.display()));
-    }
-    let mut built = base;
-    for name in &names {
-        built = built.join(name);
-        DirBuilder::new().mode(0o700).create(&built)
-            .map_err(|e| format!("cannot create {}: {e}", built.display()))?;
-        // mkdir's mode is masked by umask, so set it explicitly on what we created. Re-read with
-        // symlink_metadata first: if the entry is no longer the directory we made, stop. The window
-        // between that check and the chmod is only open to a uid that can write in the parent - and
-        // both ancestry checks above just established that is only us.
-        let md = fs::symlink_metadata(&built).map_err(|e| format!("{}: {e}", built.display()))?;
-        if md.file_type().is_symlink() || !md.is_dir() {
-            return Err(format!("{} was not created as a real directory", built.display()));
-        }
-        fs::set_permissions(&built, fs::Permissions::from_mode(0o700))
-            .map_err(|e| format!("cannot set 0700 on {}: {e}", built.display()))?;
-        // Continue from what is now on disk, resolved, so a component that turns out to be a link is
-        // followed once, deliberately, and the next mkdir lands where the checks said it would.
-        built = fs::canonicalize(&built).map_err(|e| format!("{}: {e}", built.display()))?;
-    }
-    Ok(())
-}
-
-/// Walk the LEXICAL parents and require each to be a directory nobody but root or us can write into.
-/// Unlike `check_private_ancestry` this does not canonicalize - its whole job is to notice that the
-/// string the operator gave passes through somebody else's writable directory. SUDO_UID is accepted,
-/// as in `check_outdir`, because the operator's own home is the normal case under sudo.
-fn check_lexical_ancestry(p: &Path) -> Result<(), String> {
-    let me = uid();
-    let sudo_uid: u32 = env::var("SUDO_UID").ok().and_then(|v| v.parse().ok()).unwrap_or(me);
-    let mut cur = Some(p);
-    while let Some(d) = cur {
-        // metadata() follows a link here on purpose: what matters is who can write in the directory
-        // the path actually goes through. A link that is itself planted in a private directory cannot
-        // be swapped by anyone else, so resolving it is safe.
-        let md = match fs::metadata(d) {
-            Ok(m) => m,
-            // A missing component above the point we stopped at is not possible (we stopped at the
-            // first existing one); anything else is a refusal, not a pass.
-            Err(e) => return Err(format!("cannot stat {}: {e}", d.display())),
-        };
-        if !md.is_dir() {
-            return Err(format!("{} is not a directory", d.display()));
-        }
-        if md.mode() & 0o022 != 0 {
-            return Err(format!("{} writable beyond its owner (mode {:o})", d.display(), md.mode() & 0o777));
-        }
-        if md.uid() != 0 && md.uid() != me && md.uid() != sudo_uid {
-            return Err(format!("{} owned by uid {}", d.display(), md.uid()));
-        }
-        cur = d.parent();
-    }
-    Ok(())
-}
-
-/// Is this directory safe for root to write credential material into?
-/// The pre-plant race this protects against needs write access to some component,
-/// so trust is decided by who can write, not by whether symlinks exist (/var is a
-/// symlink on macOS and in many containers, and refusing all links is useless).
-pub fn check_outdir(dir: &Path) -> Result<PathBuf, String> {
-    let md = fs::symlink_metadata(dir).map_err(|_| format!("'{}' is not a directory", dir.display()))?;
-    if md.file_type().is_symlink() {
-        return Err(format!("'{}' is a symlink", dir.display()));
-    }
-    let canon = fs::canonicalize(dir).map_err(|e| format!("cannot resolve '{}': {e}", dir.display()))?;
-    let me = uid();
-    // When invoked through sudo, the operator's real uid is SUDO_UID, and a --out under
-    // their home is owned by THEM, not by root. Refusing that is a false negative: the
-    // whole point is to hand the capture back to them. (The bash version allowed it;
-    // the first Rust port dropped it and refused /home/kali/captures outright.)
-    let sudo_uid: u32 = env::var("SUDO_UID").ok().and_then(|v| v.parse().ok()).unwrap_or(me);
-    let mut cur = Some(canon.as_path());
-    while let Some(p) = cur {
-        let m = fs::metadata(p).map_err(|e| format!("cannot stat {}: {e}", p.display()))?;
-        if m.mode() & 0o022 != 0 {
-            return Err(format!("component writable beyond its owner: {} (mode {:o})", p.display(), m.mode() & 0o7777));
-        }
-        if m.uid() != 0 && m.uid() != me && m.uid() != sudo_uid {
-            return Err(format!("component owned by uid {}, not root, you, or the sudo user: {}", m.uid(), p.display()));
-        }
-        cur = p.parent();
-    }
-    Ok(canon)
-}
-
 // ----------------------------------------------------------------- process helpers
 
 /// Build (program, argv) for a call. Pure and unit-tested, because the first draft of
@@ -791,37 +626,6 @@ fn restore_network(was_running: bool) {
     if !iface.is_empty() {
         let _ = run("dhclient", &["-1", "-q", &iface], 30);
     }
-}
-
-/// A parent is only safe to create children in if EVERY ancestor up to / is owned by
-/// root or by us and writable by nobody else. Checking only the immediate parent is not
-/// enough: an attacker who can write /home or /srv can swap the directory underneath it,
-/// which is the same rename race with one more step.
-/// Follows symlinks deliberately - /run is a symlink to /var/run on many systems, and
-/// what matters is the ownership and write bits of the resolved chain.
-fn check_private_ancestry(p: &Path) -> Result<(), String> {
-    let me = uid();
-    // NOTE: intentionally STRICTER than check_outdir, which accepts SUDO_UID. This one gates
-    // where ROOT creates a work dir; an ancestor owned by the operator (even mode 0755) lets
-    // that operator rename the directory out from under a root write - the pre-plant race. So
-    // we trust only root or the effective uid here, and make_work prefers /run for exactly
-    // this reason. Do NOT add SUDO_UID here to "match" check_outdir - they guard different things.
-    // Canonicalize FIRST, then walk. Walking the lexical parents of "/run" goes
-    // /run -> / and never inspects /var, which is the real parent of the resolved
-    // /var/run - so a writable /var would pass this check while breaking its premise.
-    let canon = fs::canonicalize(p).map_err(|e| format!("{}: {e}", p.display()))?;
-    let mut cur = Some(canon.as_path());
-    while let Some(d) = cur {
-        let md = fs::metadata(d).map_err(|e| format!("{}: {e}", d.display()))?;
-        if md.mode() & 0o022 != 0 {
-            return Err(format!("{} writable beyond its owner (mode {:o})", d.display(), md.mode() & 0o777));
-        }
-        if md.uid() != 0 && md.uid() != me {
-            return Err(format!("{} owned by uid {}", d.display(), md.uid()));
-        }
-        cur = d.parent();
-    }
-    Ok(())
 }
 
 /// Root's scratch space. /run first: it is root-owned 0755, so the rename race is
@@ -1651,12 +1455,6 @@ fn main() {
     println!("Rotating the PSK does invalidate any earlier capture.");
     restore_network(nm_was);
     let _ = fs::remove_dir_all(&work);
-}
-
-fn uid() -> u32 {
-    Command::new("id").arg("-u").output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().parse().unwrap_or(1))
-        .unwrap_or(1)
 }
 
 // ----------------------------------------------------------------- tests

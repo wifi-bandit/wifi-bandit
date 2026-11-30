@@ -9,6 +9,7 @@ serde_json = "1.0.154"
 serde = { version = "1", features = ["derive"] }
 tempfile = "3"
 libc = "0.2"
+wifi-audit = { path = "../wifi-audit" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 rfd = "0.16"
