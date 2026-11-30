@@ -90,9 +90,25 @@ firmware are found (`WIFI_AUDIT_BACKEND=guest|native` overrides; `UWIFI_BIN`/`UW
 the build). The station to deauth is read from **stdin**, the same contract the guest path already
 uses — which is also what the GUI pipes. Needs `hcxpcapngtool`, `tshark`, `hashcat` on PATH.
 
-**PMKID (`--auto 1`) is guest-only**: the injection primitive is verified on this card, the
-RSNXE/PMKID frame is not, and a wrong KDE fails silently — the AP simply never emits a PMKID, which
-looks exactly like a hardened network.
+**`--auto 1` on native is a passive harvest, not a PMKID attack.** It listens on the target's
+channel and converts whatever EAPOL occurs naturally; it transmits nothing. An injected
+RSNXE/PMKID request is **guest-only**: the injection primitive is verified on this card, that
+particular frame is not, and a wrong KDE fails silently — the AP simply never emits a PMKID, which
+looks exactly like a hardened network. Its empty result says so explicitly, because in a verdict
+tool that distinction is the whole point.
+
+Reading a native failure correctly — three different causes produce "nothing captured":
+
+- **`no frames at all were heard on channel N`** → the radio opened fine and the channel was empty.
+  uwifi creates the pcap *lazily on the first frame*, so a missing file is not an error. This is not
+  a broken adapter and **not a blocked country code**: ch124 captures under `PL`/`US`/`DE`/`GB`/`AU`
+  alike, so don't chase `-C` when a capture comes up empty.
+- **`adapter unavailable` / `Access denied`** → see the contention note below.
+- **A deauth that worked but produced no hash** → the client left and reassociated somewhere the
+  follow-up listen could not see. `classify_empty` distinguishes *still associated* (frames had no
+  effect — a real finding) from *roamed to a BSS we can hear* (re-run `--bssid <that>`) from
+  *client unheard* and *target gone*. On this mesh the client moves bands within minutes, and
+  802.11r fast transition (this network advertises `dot11r`) may carry no EAPOL 4-way at all.
 
 If a native job reports `could not claim interface 0: Access denied`, that is **not** a permissions
 problem: another userspace driver owns the single-occupancy card. `pgrep -fl mt76` and stop the
