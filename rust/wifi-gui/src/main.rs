@@ -569,6 +569,8 @@ fn crack_remote(tx: &Sender<Msg>, guest: &str, out: &str, rhost: &str, rhc: &str
 
 struct App {
     #[cfg(target_os = "macos")]
+    toolbar: Option<interface::Toolbar>,
+    #[cfg(target_os = "macos")]
     usb_check: local_usb::Check,
     audit_tools: Option<interface::AuditTools>,
     view: interface::View,
@@ -629,6 +631,8 @@ impl Default for App {
     fn default() -> Self {
         let (tx, rx) = channel();
         let mut app = App {
+            #[cfg(target_os = "macos")]
+            toolbar: None,
             #[cfg(target_os = "macos")]
             usb_check: local_usb::Check::default(),
             audit_tools: None,
@@ -1062,7 +1066,11 @@ fn main() -> eframe::Result {
         opts,
         Box::new(|cc| {
             interface::configure(&cc.egui_ctx);
-            Ok(Box::new(App::default()))
+            Ok(Box::new(App {
+                #[cfg(target_os = "macos")]
+                toolbar: interface::Toolbar::install(cc),
+                ..App::default()
+            }))
         }),
     )
 }
