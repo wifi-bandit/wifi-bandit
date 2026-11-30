@@ -160,62 +160,177 @@ pub fn check_lexical_ancestry(p: &Path) -> Result<(), String> {
 }
 
 
-/// Permissions that let somebody write into a directory, as they appear in an ACL entry.
+/// Permissions that let somebody write into a directory, as `ls -lde` prints them on this machine.
+/// Measured, not recalled: `chmod +a` accepts the short tokens and `ls` prints them verbatim, while
+/// the long spellings (`write_attributes`, `write_security`) are rejected outright. "write" is kept
+/// as a safety net even though chmod normalizes it away, because an ACL written by another tool may
+/// carry it.
 const WRITE_FLAGS: [&str; 10] = [
-    "write", "append", "erase", "delete", "delete_child", "add_file", "add_subdirectory",
-    "write_acl", "write_attributes", "write_extattr",
+    "write", "append", "delete", "delete_child", "add_file", "add_subdirectory", "chown",
+    "writeattr", "writeextattr", "writesecurity",
 ];
 
-/// True when `dir` carries an ACL entry that lets somebody other than its owner write in it.
+/// What the ACL of a directory says about who may write in it.
+#[derive(Debug, PartialEq)]
+pub enum AclState {
+    /// No ACL at all.
+    None,
+    /// An ACL is present but grants nothing to anyone but root or us.
+    Clean,
+    /// An allow entry hands write-equivalent control to somebody else.
+    GrantsWrite,
+    /// The ACL could not be read or parsed. Treated as a refusal: a gate that cannot see the
+    /// permissions must not conclude they are safe.
+    Unknown,
+}
+
+/// Read the ACL of `dir` and decide whether anyone but root or this process may write in it.
 ///
-/// Mode bits are not the whole answer on macOS. Every home directory here carries
-/// `group:everyone deny delete`, which is a DENY and harmless; but an `allow` entry can grant
-/// add_file / write / delete_child to a principal the mode string never mentions, and a directory
-/// whose mode says 755 can be world-writable through that entry. So the check distinguishes the two:
-/// denies are ignored, and an allow for anyone but root or this user is a refusal.
+/// Mode bits are not the whole answer on macOS: an allow entry can grant add_file / delete_child /
+/// chown to a principal the mode string never mentions, so a directory reading 755 can be
+/// world-writable through its ACL. Denies are ignored on purpose - every home directory on this
+/// machine carries `group:everyone deny delete`, and refusing that would make the tool reject its
+/// own default location.
 ///
-/// `ls -lde` is used rather than an ACL binding because it is the same view the operator sees, it
-/// exists on every macOS and Linux box this tool runs on, and it adds no dependency. If it is
-/// missing or fails, the mode and ownership checks still ran, so the answer degrades to "no ACL
-/// seen", not to "safe".
-pub fn acl_allows_others_to_write(dir: &Path) -> bool {
-    let Ok(out) = Command::new("ls").args(["-lde", &dir.display().to_string()]).output() else {
-        return false;
+/// Identities are resolved to numbers, never compared as strings: the first draft matched the
+/// principal against `$USER`, which is an environment variable and therefore settable by whoever
+/// launches the process. A `user:` principal is resolved with getpwnam and compared against the
+/// trusted uid set; a `group:` principal with getgrnam against our own supplementary groups;
+/// `everyone` and anything unresolvable are not us.
+pub fn acl_state(dir: &Path, me: u32, sudo_uid: u32) -> AclState {
+    // Resolve first: on macOS /var and /etc are links, and `ls -d` on a link prints the link's own
+    // mode (lrwxr-xr-x), which would read as "not a directory" and refuse a perfectly ordinary
+    // system path. The ACL that matters is the one on the directory the kernel will write into.
+    let Ok(resolved) = fs::canonicalize(dir) else { return AclState::Unknown };
+    let ls = ["/bin/ls", "/usr/bin/ls"].iter().find(|p| Path::new(p).exists()).copied();
+    let Some(ls) = ls else { return AclState::Unknown };
+    let Ok(out) = Command::new(ls).arg("-lde").arg("--").arg(&resolved).output() else {
+        return AclState::Unknown;
     };
-    let text = String::from_utf8_lossy(&out.stdout);
-    let mut lines = text.lines();
-    let Some(head) = lines.next() else { return false };
-    let mode = head.split_whitespace().next().unwrap_or("");
-    if !mode.contains('+') {
-        return false; // no ACL on this directory at all
+    if !out.status.success() {
+        return AclState::Unknown;
     }
-    let me = env::var("USER").unwrap_or_default();
+    let text = match String::from_utf8(out.stdout.clone()) {
+        Ok(t) => t,
+        Err(_) => return AclState::Unknown,
+    };
+    let mut lines = text.lines();
+    let Some(head) = lines.next() else { return AclState::Unknown };
+    let mode = head.split_whitespace().next().unwrap_or("");
+    if !mode.starts_with('d') {
+        return AclState::Unknown; // not a directory listing at all
+    }
+    if !mode.contains('+') {
+        return AclState::None; // no ACL on this directory
+    }
+    let mut clean = true;
+    let mut saw_entry = false;
     for entry in lines {
         let e = entry.trim();
         if e.is_empty() || e.starts_with("total") {
             continue;
         }
+        saw_entry = true;
         // "0: group:everyone deny delete" - the index prefix is before the first colon.
-        let Some((_, rest)) = e.split_once(':') else { continue };
+        let Some((_, rest)) = e.split_once(':') else { return AclState::Unknown };
         let f: Vec<&str> = rest.split_whitespace().collect();
         if f.len() < 3 {
-            continue;
+            return AclState::Unknown;
         }
         let (principal, action) = (f[0], f[1]);
         if !action.eq_ignore_ascii_case("allow") {
             continue; // a deny grants nothing
         }
-        let ours = principal == "owner@"
-            || principal == "user:root"
-            || (principal.starts_with("user:") && principal["user:".len()..] == me);
-        if ours {
+        if principal_is_trusted(principal, me, sudo_uid) {
             continue;
         }
         if f[2..].iter().flat_map(|tok| tok.split(',')).any(|fl| WRITE_FLAGS.contains(&fl)) {
-            return true;
+            return AclState::GrantsWrite;
         }
+        // An allow to a stranger that we do not recognise as write-equivalent is still an allow we
+        // cannot account for; do not call the directory clean on its strength.
+        clean = false;
+    }
+    if !saw_entry {
+        return AclState::Unknown; // a '+' in the mode but no entries to read
+    }
+    if clean { AclState::Clean } else { AclState::Unknown }
+}
+
+/// Is this ACL principal root or this process? Resolved to numeric ids; an unresolvable name is not
+/// us, and `everyone` never is.
+fn principal_is_trusted(principal: &str, me: u32, sudo_uid: u32) -> bool {
+    if principal == "owner@" {
+        return true;
+    }
+    // `everyone` (and `local`) are implicit memberships: on macOS `id` lists 12(everyone) for every
+    // user, so resolving it through getgrouplist would make the most dangerous principal look like
+    // us and invert the gate. These are never us, whatever the group database says.
+    if principal == "everyone" || principal == "group:everyone" || principal == "group:local" {
+        return false;
+    }
+    if let Some(name) = principal.strip_prefix("user:") {
+        return match uid_of_name(name) {
+            Some(u) => u == 0 || u == me || u == sudo_uid,
+            None => false,
+        };
+    }
+    if let Some(name) = principal.strip_prefix("group:") {
+        return match gid_of_name(name) {
+            Some(g) => our_gids().contains(&g),
+            None => false,
+        };
     }
     false
+}
+
+fn uid_of_name(name: &str) -> Option<u32> {
+    let c = std::ffi::CString::new(name).ok()?;
+    // SAFETY: getpwnam returns a pointer to static storage that must not be freed.
+    let pw = unsafe { libc::getpwnam(c.as_ptr()) };
+    if pw.is_null() {
+        None
+    } else {
+        Some(unsafe { (*pw).pw_uid })
+    }
+}
+
+fn gid_of_name(name: &str) -> Option<u32> {
+    let c = std::ffi::CString::new(name).ok()?;
+    let gr = unsafe { libc::getgrnam(c.as_ptr()) };
+    if gr.is_null() {
+        None
+    } else {
+        Some(unsafe { (*gr).gr_gid })
+    }
+}
+
+/// Our own group memberships, primary included. Used to decide whether a `group:` principal in an
+/// ACL is us; an entry for a group we are not in is somebody else's.
+fn our_gids() -> Vec<u32> {
+    // SAFETY: getpwuid/getgrouplist return pointers to static storage; the buffer is ours.
+    unsafe {
+        let me = libc::getuid();
+        let pw = libc::getpwuid(me);
+        if pw.is_null() {
+            return vec![libc::getgid()];
+        }
+        // On macOS gid_t is i32, so the buffer is i32 and converted on the way out.
+        let mut gids: Vec<libc::c_int> = vec![0; 32];
+        let mut n: libc::c_int = gids.len() as libc::c_int;
+        let base = (*pw).pw_gid as libc::c_int;
+        let r = libc::getgrouplist((*pw).pw_name, base, gids.as_mut_ptr(), &mut n);
+        if r < 0 {
+            gids.resize(n.max(1) as usize, 0);
+            libc::getgrouplist((*pw).pw_name, base, gids.as_mut_ptr(), &mut n);
+        }
+        gids.truncate(n.max(0) as usize);
+        let mut out: Vec<u32> = gids.iter().map(|g| *g as u32).collect();
+        if !out.contains(&(*pw).pw_gid) {
+            out.push((*pw).pw_gid);
+        }
+        out
+    }
 }
 
 /// The three properties a directory on a capture path must have: nobody but root or us can write in
@@ -228,10 +343,15 @@ fn is_private_dir(md: &fs::Metadata, dir: &Path, me: u32, sudo_uid: u32) -> Resu
     if md.uid() != 0 && md.uid() != me && md.uid() != sudo_uid {
         return Err(format!("{} owned by uid {}", dir.display(), md.uid()));
     }
-    if acl_allows_others_to_write(dir) {
-        return Err(format!("{} carries an ACL granting write beyond its owner", dir.display()));
+    match acl_state(dir, md.uid(), sudo_uid) {
+        AclState::None | AclState::Clean => Ok(()),
+        AclState::GrantsWrite => Err(format!(
+            "{} carries an ACL granting write beyond its owner", dir.display()
+        )),
+        AclState::Unknown => Err(format!(
+            "the ACL of {} could not be read; refusing rather than assuming it is clean", dir.display()
+        )),
     }
-    Ok(())
 }
 
 /// Is this directory safe for root to write credential material into?
@@ -314,7 +434,7 @@ mod tests {
         let _ = Command::new("chmod")
             .args(["+a", "group:everyone deny delete", deny.to_str().unwrap()])
             .status();
-        assert!(!acl_allows_others_to_write(&deny), "a deny entry grants nothing");
+        assert_eq!(acl_state(&deny, uid(), uid()), AclState::Clean, "a deny entry grants nothing");
         ensure_out(&deny.join("Captures")).expect("a deny-only ACL is not a writability problem");
 
         let allow = base.join("allow");
@@ -329,10 +449,52 @@ mod tests {
             let _ = fs::remove_dir_all(&base);
             return;
         }
-        assert!(acl_allows_others_to_write(&allow), "the grant must be visible to the gate");
+        assert_eq!(acl_state(&allow, uid(), uid()), AclState::GrantsWrite, "the grant must be visible to the gate");
         let e = ensure_out(&allow.join("Captures")).expect_err("must not build under it");
         assert!(e.contains("ACL"), "{e}");
         assert!(check_outdir(&allow).is_err(), "the validator must agree with the creator");
+
+        // chown and writesecurity are write-equivalent control even though they never touch a file's
+        // bytes: with them a stranger can re-own the directory or rewrite its ACL, and then take it.
+        let control = base.join("control");
+        DirBuilder::new().mode(0o700).create(&control).unwrap();
+        let ok = Command::new("chmod")
+            .args(["+a", "group:everyone allow chown,writesecurity", control.to_str().unwrap()])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if ok {
+            assert_eq!(
+                acl_state(&control, uid(), uid()),
+                AclState::GrantsWrite,
+                "chown/writesecurity must count as write-equivalent"
+            );
+            assert!(ensure_out(&control.join("Captures")).is_err());
+        }
+
+        // An allow for OUR OWN user is not a grant to somebody else.
+        let mine = base.join("mine");
+        DirBuilder::new().mode(0o700).create(&mine).unwrap();
+        let me = env::var("USER").unwrap_or_default();
+        let ok = Command::new("chmod")
+            .args(["+a", &format!("user:{me} allow add_file,delete_child"), mine.to_str().unwrap()])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if ok {
+            assert_eq!(acl_state(&mine, uid(), uid()), AclState::Clean, "our own grant is not a stranger's");
+        }
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn an_unreadable_acl_is_a_refusal_not_a_pass() {
+        // The gate must fail closed. A path that cannot be listed (here: one that does not exist,
+        // which makes ls exit non-zero) is Unknown, and Unknown is refused by is_private_dir.
+        let ghost = std::env::temp_dir().join(format!("wa-acl-ghost-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&ghost);
+        assert_eq!(acl_state(&ghost, uid(), uid()), AclState::Unknown);
+        let md = fs::metadata(std::env::temp_dir()).unwrap();
+        assert!(is_private_dir(&md, &ghost, uid(), uid()).is_err());
     }
 }
