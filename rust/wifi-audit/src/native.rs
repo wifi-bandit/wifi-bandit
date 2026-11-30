@@ -1056,8 +1056,10 @@ fn native_handshake(
     // 4-way handshake lasts about 50 ms, so time on the right channel beats coverage: a hopping
     // listen was measured to miss joins that a locked one decoded.
     let join = work.join("rejoin.pcap");
+    let mut listen = RadioStats::default();
     if let Ok(st) = capture(t, Some(cfg.chan), 15, country, &join) {
         println!("       {}", st.summary_line());
+        listen = st;
     }
     let (mut hashes, mut conv) = to_22000(&[&inj, &join], work);
     let mut scoped = scope_22000(&hashes, target);
@@ -1069,6 +1071,12 @@ fn native_handshake(
         println!("       no handshake on ch{}; listening across both bands in case it roamed", cfg.chan);
         if let Ok(st) = capture(t, None, 20, country, &roam) {
             println!("       {}", st.summary_line());
+            listen.frames += st.frames;
+            listen.bad_fcs += st.bad_fcs;
+            listen.legacy += st.legacy;
+            listen.ht += st.ht;
+            listen.vht += st.vht;
+            listen.he += st.he;
         }
         if roam.is_file() {
             let (h2, c2) = to_22000(&[&inj, &join, &roam], work);
@@ -1117,7 +1125,7 @@ fn native_handshake(
             }
         }
         let reason = classify_empty(target, &client, &stas, target_heard);
-        println!("       {}", explain_empty(&reason, target, &client, country));
+        println!("       {}", explain_empty(&reason, target, &client, &listen));
         return 1;
     }
     let stamp = std::time::SystemTime::now()
@@ -1225,7 +1233,7 @@ pub fn classify_empty(target: &str, client: &str, stas: &[(String, String)], tar
     }
 }
 
-pub fn explain_empty(r: &EmptyReason, target: &str, client: &str, country: &str) -> String {
+pub fn explain_empty(r: &EmptyReason, target: &str, client: &str, stats: &RadioStats) -> String {
     match r {
         EmptyReason::StillAssociated => format!(
             "{client} is still associated to {target} after the deauths. Either the frames did not \
@@ -1237,11 +1245,26 @@ pub fn explain_empty(r: &EmptyReason, target: &str, client: &str, country: &str)
              tool can hear. the handshake is on that bssid, so the scope filter correctly dropped it. \
              re-run with --bssid {b} to capture it; on a mesh, pinning one bssid loses handshakes to \
              roaming."),
-        EmptyReason::ClientUnheard => format!(
-            "{client} is no longer visible on {target}, and it was not seen anywhere in the follow-up \
-             capture either. it most likely reassociated on a channel this listen did not cover (it \
-             watched one channel under country {country}), so the reauth happened out of earshot. \
-             a wider follow-up listen, or a target that does not roam, is the next step."),
+        EmptyReason::ClientUnheard => {
+            if stats.decoded_high_rate() {
+                format!(
+                    "{client} is no longer visible on {target}, and it was not seen anywhere in the \
+                     follow-up capture either, so it most likely reassociated on a channel this listen \
+                     did not cover. a wider follow-up listen, or a target that does not roam, is the \
+                     next step."
+                )
+            } else {
+                format!(
+                    "{client} was not seen again on {target}, but this capture decoded no high-rate \
+                     frames ({} frames, {} of them HT or above), and unicast data is exactly what goes \
+                     missing - measured on this card at roughly 6 of 200 known frames recovered. \
+                     absence here is weak evidence: the client may have stayed associated and simply \
+                     been inaudible. treat this run as inconclusive rather than as a roam.",
+                    stats.frames,
+                    stats.ht + stats.vht + stats.he
+                )
+            }
+        }
         EmptyReason::TargetGone => format!(
             "{target} itself was absent from the follow-up capture: the BSS changed channel or moved \
              to a radar channel. Re-survey and re-aim; the previous lock is no longer where it lives."),
@@ -2082,11 +2105,23 @@ mod tests {
             EmptyReason::ClientUnheard,
             EmptyReason::TargetGone,
         ];
-        let msgs: Vec<String> = reasons.iter().map(|r| explain_empty(r, &t, &c, "PL")).collect();
+        let good_rx = RadioStats { frames: 1000, bad_fcs: 10, legacy: 500, ht: 400, vht: 100, he: 0 };
+        let msgs: Vec<String> = reasons.iter().map(|r| explain_empty(r, &t, &c, &good_rx)).collect();
         let uniq: std::collections::HashSet<&String> = msgs.iter().collect();
         assert_eq!(uniq.len(), 4, "explanations collapsed into one: {msgs:?}");
         assert!(msgs[1].contains("cc:cc:cc:cc:cc:cc"), "must name the BSS to re-aim at");
         assert!(msgs[0].contains("still associated"));
+
+        // "client not seen" means different things depending on what the receiver can hear. Measured
+        // on this card: 6 of 200 known unicast frames recovered, so absence is weak evidence and the
+        // message must say so instead of reporting a roam that may not have happened.
+        let blind = RadioStats { frames: 900, bad_fcs: 120, legacy: 900, ht: 0, vht: 0, he: 0 };
+        let weak = explain_empty(&EmptyReason::ClientUnheard, &t, &c, &blind);
+        assert!(weak.contains("weak evidence"), "{weak}");
+        assert!(weak.contains("inconclusive"), "{weak}");
+        let strong = explain_empty(&EmptyReason::ClientUnheard, &t, &c, &good_rx);
+        assert!(strong.contains("did not cover"), "{strong}");
+        assert!(!strong.contains("weak evidence"), "a good capture should not be hedged: {strong}");
     }
 
     /// Minimal beacon: 24-byte header, 12 fixed bytes, then whatever IEs the test needs.
