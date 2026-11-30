@@ -451,9 +451,16 @@ impl App {
                 // Disabled rather than erroring on click: on the native backend PMKID is not
                 // implemented, and a click that silently did nothing was the exact bug class this
                 // tool has already been bitten by (the silent no-op deauth).
+                // In native mode this is a passive listen - no frames go out, and no PMKID is
+                // injected (that RSNXE frame is unverified here and would fail silently).
+                let label = if native { "Harvest (passive)" } else { "PMKID" };
                 if ui
-                    .add_enabled(!native, Button::new("PMKID"))
-                    .on_disabled_hover_text("PMKID needs the Kali guest: the RSNXE frame is not verified on the native backend.")
+                    .add_enabled(true, Button::new(label))
+                    .on_hover_text(if native {
+                        "Listen on the target's channel and collect whatever handshake occurs naturally. Transmits nothing."
+                    } else {
+                        "PMKID capture on the guest, without a deauth."
+                    })
                     .clicked()
                 {
                     self.start(Action::Pmkid);

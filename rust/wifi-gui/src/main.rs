@@ -169,6 +169,17 @@ fn native_args(
             a.push("--auto".to_string());
             a.push("2".to_string());
         }
+        Action::Pmkid => {
+            // passive harvest: listen only. No --client, and nothing is piped on stdin either.
+            a.push("--bssid".to_string());
+            a.push(bssid.to_string());
+            if chan > 0 {
+                a.push("--chan".to_string());
+                a.push(chan.to_string());
+            }
+            a.push("--auto".to_string());
+            a.push("1".to_string());
+        }
         Action::CrackLocal => {
             a.push("--bssid".to_string());
             a.push(bssid.to_string());
@@ -198,12 +209,12 @@ enum Action {
 }
 
 impl Action {
-    /// Does the native backend implement this at all? Scan is passive radio, deauth+capture and
-    /// local crack are the verified path. PMKID has no confirmed RSNXE frame here (a wrong one fails
-    /// silently, which is worse than failing loudly) and remote crack reads the guest's capture
-    /// directory, so neither belongs on this Mac.
+    /// Does the native backend implement this at all? Scan and PMKID are passive radio, deauth+capture
+    /// and local crack are the verified transmit/crack path. PMKID means a PASSIVE HARVEST here, not
+    /// an injected RSNXE request - that frame is unverified and would fail silently. Remote crack
+    /// reads the guest's capture directory, so it stays a guest action.
     fn executes_radio(self) -> bool {
-        matches!(self, Action::Scan | Action::DeauthCapture | Action::CrackLocal)
+        matches!(self, Action::Scan | Action::Pmkid | Action::DeauthCapture | Action::CrackLocal)
     }
 }
 
@@ -605,12 +616,6 @@ impl App {
 
         // ---- native backend: run wifi-audit on THIS machine, no ssh, no guest, no root.
         if self.native {
-            if action == Action::Pmkid {
-                self.push("PMKID capture is not available on the native backend (the RSNXE frame is \
-                           unverified here and fails silently). Switch Radio backend to the Kali guest.");
-                self.record_event("PMKID refused (native)");
-                return;
-            }
             if action == Action::CrackRemote {
                 self.push("remote crack reads the capture from the guest; switch Radio backend to the Kali guest.");
                 return;
@@ -653,8 +658,9 @@ impl App {
                     owned_env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
                 let r = match action {
                     Action::Scan => stream_run_capture(&tx, &bin, &refs, "this Mac", &env),
+                    // only a deauth needs the picked station piped in; harvest and crack take none
                     Action::DeauthCapture => stream_run(&tx, &bin, &refs, Some(&client), &env),
-                    Action::CrackLocal => stream_run(&tx, &bin, &refs, None, &env),
+                    Action::Pmkid | Action::CrackLocal => stream_run(&tx, &bin, &refs, None, &env),
                     _ => Err("this action is not available on the native backend".to_string()),
                 };
                 tx.send(Msg::Done(r)).ok();
@@ -716,7 +722,7 @@ impl App {
 fn describe(a: Action) -> &'static str {
     match a {
         Action::Scan => "scan (guest survey -> JSON)",
-        Action::Pmkid => "PMKID capture (no deauth)",
+        Action::Pmkid => "passive harvest (no frames transmitted)",
         Action::DeauthCapture => "unicast deauth + handshake capture",
         Action::CrackLocal => "crack on the guest (CPU)",
         Action::CrackRemote => "crack on the remote GPU host",
@@ -901,10 +907,21 @@ mod tests {
     }
 
     #[test]
+    fn native_harvest_is_passive_and_carries_no_client() {
+        let a = native_args(Action::Pmkid, "02:00:5e:10:00:a1", 1, 60, "", "");
+        assert_eq!(flag_val(&a, "--auto"), Some("1"));
+        assert_eq!(flag_val(&a, "--bssid"), Some("02:00:5e:10:00:a1"));
+        assert_eq!(flag_val(&a, "--chan"), Some("1"));
+        // a passive harvest must not be able to name a station to attack
+        assert!(!a.iter().any(|s| s == "--client"), "{a:?}");
+        assert!(!a.iter().any(|s| s == "--json"), "{a:?}");
+    }
+
+    #[test]
     fn native_argv_carries_no_backend_or_country_flag() {
         // backend and country travel through the child's environment; if they ever appear in argv
         // again there are two ways to say one thing, which is what this removed
-        for act in [Action::Scan, Action::DeauthCapture, Action::CrackLocal] {
+        for act in [Action::Scan, Action::Pmkid, Action::DeauthCapture, Action::CrackLocal] {
             let a = native_args(act, "aa:bb:cc:dd:ee:ff", 1, 30, "/tmp/o", "/tmp/w.txt");
             for banned in ["--backend", "--country", "--client"] {
                 assert!(!a.iter().any(|s| s == banned), "{banned} must not be argv: {a:?}");
@@ -946,9 +963,9 @@ mod tests {
 
     #[test]
     fn refused_actions_produce_no_radio_arguments() {
-        // PMKID and remote crack are gated before dispatch; the builder must not be able to
-        // assemble an --auto the backend cannot honour.
-        for act in [Action::Pmkid, Action::CrackRemote] {
+        // remote crack is a guest concept; the builder must not be able to assemble an --auto the
+        // backend cannot honour if that gate is ever removed.
+        for act in [Action::CrackRemote] {
             let a = native_args(act, "aa:bb:cc:dd:ee:ff", 1, 20, "/tmp/o", "/tmp/w.txt");
             assert!(a.is_empty(), "refused action must build nothing: {a:?}");
         }

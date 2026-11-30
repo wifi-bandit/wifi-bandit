@@ -33,10 +33,12 @@
 //! runs first and names the owning process, so the operator is not sent to debug libusb.
 //!
 //! WHAT THIS BACKEND DELIBERATELY DOES NOT DO:
-//!   * PMKID capture (menu 1). It needs an Association Request carrying an RSNXE/PMKID KDE. The
-//!     injection primitive is verified; my byte layout for that element is not, and a wrong KDE
+//!   * PMKID capture. It needs an Association Request carrying an RSNXE/PMKID KDE. The injection
+//!     primitive is verified on this card; my byte layout for that element is not, and a wrong KDE
 //!     fails SILENTLY - the AP simply never emits the PMKID, indistinguishable from a hardened
-//!     network. It stays on the guest until it has been seen working here.
+//!     network - which would corrupt the very verdict this tool exists to produce. Menu 1 on this
+//!     backend is therefore a PASSIVE harvest (listen long, transmit nothing) rather than a fake
+//!     PMKID attack; run the guest for a real PMKID attempt until the KDE is confirmed on air.
 //!   * Anything needing a Linux-only binary (wash, bully, aircrack). WPS is reported "unknown", not
 //!     "no", precisely so the verdict cannot downgrade itself because a tool is missing.
 
@@ -745,6 +747,61 @@ pub fn client_from_stdin() -> String {
     line.trim().to_string()
 }
 
+/// Native menu 1 = PASSIVE harvest. Listen on the target's channel and convert whatever EAPOL
+/// traffic occurs naturally; transmit nothing.
+///
+/// Why this exists instead of the guest's PMKID action: getting a PMKID means injecting an
+/// Association Request carrying an RSNXE/PMKID KDE, and that frame is not verified on this card - a
+/// wrong KDE fails SILENTLY (the AP never emits one, indistinguishable from a hardened network), so
+/// shipping it would corrupt the verdict. A long passive listen is strictly weaker but honest, and on
+/// a network with many clients roaming (this one: 21 stations on a mesh that moves clients between
+/// bands within minutes) it often collects a real handshake anyway, at zero cost to anyone else.
+/// It is also the right tool when a deauth-driven capture misses the rejoin because the client roamed
+/// onto a BSS or channel the follow-up listen did not cover.
+fn passive_harvest(t: &Tools, cfg: &Cfg, target: &str, work: &Path, country: &str) -> i32 {
+    println!("  passive harvest on ch {} for {}s - listening only, NOTHING is transmitted", cfg.chan, cfg.secs);
+    println!("  (on a mesh, clients roam: a longer window is usually more effective than a deauth)");
+    let raw = work.join("harvest.pcap");
+    if let Err(e) = capture(t, Some(cfg.chan), cfg.secs, country, &raw) {
+        println!("  {e}");
+        return 1;
+    }
+    let (hashes, conv) = to_22000(&[&raw], work);
+    let scoped = scope_22000(&hashes, target);
+    let total = hashes.lines().filter(|l| l.starts_with("WPA*")).count();
+    for k in ["EAPOL M1 messages", "EAPOL M2 messages", "EAPOL pairs written", "PMKID"] {
+        if let Some(l) = conv.lines().find(|l| l.starts_with(k)) {
+            println!("       {}", l.trim());
+        }
+    }
+    println!("  digests for the pinned target: {} (of {total} captured)", scoped.len());
+    if scoped.is_empty() {
+        println!("       nothing yet. No frames were sent, so this is NOT a hardened-network finding -");
+        println!("       it only means no handshake happened on this channel in the window.");
+        println!("       Widen --seconds, or use menu 2 if the operator accepts a deauth.");
+        return 1;
+    }
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs().to_string())
+        .unwrap_or_default();
+    let dest = cfg.out.join(format!("hash.{stamp}.native-passive.22000"));
+    if let Err(e) = write_secure(&dest, format!("{}\n", scoped.join("\n")).as_bytes()) {
+        println!("  cannot write the hash file: {e}");
+        return 2;
+    }
+    println!("       wrote {} (0600)", dest.display());
+    if cfg.keep_raw {
+        let name = format!("native-raw.{stamp}.harvest.pcap");
+        if let Ok(b) = fs::read(&raw) {
+            let d = cfg.out.join(name);
+            let _ = write_secure(&d, &b);
+            println!("       [WARN] kept channel-locked raw capture: {}", d.display());
+        }
+    }
+    0
+}
+
 /// Menu 2 on the guest = unicast deauth then capture the reconnect. Native equivalent, recording
 /// during transmission and then listening on, because the rejoin often outlives the inject run.
 fn native_handshake(
@@ -1224,7 +1281,7 @@ pub fn run_with(t: &Tools, cfg: &Cfg, ask: fn() -> String) -> i32 {
     let mut choice = cfg.auto.clone();
     loop {
         if choice.is_empty() {
-            println!("\n  1 PMKID (guest only)   2 deauth + handshake   3 crack locally");
+            println!("\n  1 passive harvest (no TX)   2 deauth + handshake   3 crack locally");
             print!("  action: ");
             let _ = io::stdout().flush();
             let mut l = String::new();
@@ -1234,13 +1291,7 @@ pub fn run_with(t: &Tools, cfg: &Cfg, ask: fn() -> String) -> i32 {
             choice = l.trim().to_string();
         }
         let code = match choice.as_str() {
-            "1" => {
-                println!("  PMKID is not available on the native backend - see the module notes: the");
-                println!("  injection primitive is verified on this card, the RSNXE/PMKID frame is not,");
-                println!("  and a wrong KDE fails silently (no PMKID, exactly like a hardened AP).");
-                println!("  Run menu 1 on the Kali guest until this is confirmed on air.");
-                1
-            }
+            "1" => passive_harvest(t, &cfg, &target, &work, &country),
             "2" => native_handshake(t, &cfg, &target, &clients, &work, &country, ask),
             "3" => native_crack(&cfg, &target),
             other => {
