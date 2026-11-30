@@ -116,12 +116,21 @@ pub fn is_real_holder(line: &str) -> bool {
         && !l.contains("wifi-gui")
 }
 
+/// True when a `pgrep -fl` line describes the helper itself running, not some shell whose command
+/// text happens to mention it. `pgrep -l` prints "PID name args", so the second field is the process:
+/// a `/bin/bash -c '... uwifi capture ...'` line is my own tooling, and reporting it as the holder
+/// would send the operator off to kill a process that has nothing to do with the card.
+pub fn is_helper_process(line: &str, pat: &str) -> bool {
+    let Some(exe) = line.split_whitespace().nth(1) else { return false };
+    exe.rsplit('/').next().unwrap_or("") == pat
+}
+
 pub fn contention() -> Option<String> {
     let mut holders: Vec<String> = Vec::new();
-    for pat in ["mt76wland", "kismet_cap_usbwifi"] {
+    for pat in ["mt76wland", "kismet_cap_usbwifi", "uwifi"] {
         let Ok(out) = Command::new("pgrep").args(["-fl", pat]).output() else { continue };
         for line in String::from_utf8_lossy(&out.stdout).lines() {
-            if line.contains(pat) && is_real_holder(line) {
+            if line.contains(pat) && is_real_holder(line) && is_helper_process(line, pat) {
                 holders.push(line.trim().to_string());
             }
         }
@@ -131,8 +140,8 @@ pub fn contention() -> Option<String> {
     }
     Some(format!(
         "another userspace driver holds the adapter:\n       {}\n       \
-         one process can own the card at a time. stop it (the mt76-up.sh terminal, or the Kismet \
-         server) and run again.",
+         one process can own the card at a time. stop it (the mt76-up.sh terminal, the Kismet \
+         server, or a uwifi capture left running by an interrupted job) and run again.",
         holders.join("\n       ")
     ))
 }
@@ -619,7 +628,13 @@ pub fn capture(t: &Tools, chan: Option<u32>, secs: u64, country: &str, out: &Pat
              before drawing a conclusion about the target."
         ));
     }
-    Ok(parse_uwifi_summary(&uout))
+    let mut stats = parse_uwifi_summary(&uout);
+    // The driver writes frames it knows are corrupt straight into the pcap. Measured here: 584 of
+    // 4796 frames in a 60 s window carried the bad-FCS flag, and EVERY auth, (re)association and
+    // EAPOL frame in that capture was one of them - the "clients are joining but no handshake"
+    // reading was pure bit error. Remove them before anything counts or converts.
+    stats.dropped = sanitize_pcap(out) as u64;
+    Ok(stats)
 }
 
 /// Transmit the frames in `frames` while recording RX into `out`, in ONE process.
@@ -684,7 +699,31 @@ pub fn inject_record(
             ),
         });
     }
+    sanitize_pcap(out);
     Ok(o)
+}
+
+/// What the hardware said about our transmission: `sent N frames in T s, S status reports, A acked`.
+/// The ACK count is the only positive evidence that a frame reached the station we aimed at, so it
+/// belongs in the report: 0 acked with the target clearly audible means our side of the link is not
+/// being heard, which is a different problem from a station that receives the frame and ignores it.
+pub fn parse_tx_ack(text: &str) -> Option<(u64, u64)> {
+    let line = text.lines().find(|l| l.contains("status reports") && l.contains("acked"))?;
+    let f: Vec<&str> = line.split_whitespace().collect();
+    let num_before = |word: &str| -> Option<u64> {
+        // The driver's line is punctuated ("4 status reports, 0 acked,"), so compare on the word
+        // with its comma removed. Skipping this makes every real run read as "not reported".
+        // position(), not rposition(): the same line ends with "received 4902 frames", and searching
+        // backwards finds that number instead of the one we sent.
+        let i = f.iter().position(|w| w.trim_end_matches(',') == word)?;
+        if i == 0 {
+            return None;
+        }
+        f[i - 1].trim_end_matches(',').parse::<u64>().ok()
+    };
+    let sent = num_before("frames")?;
+    let acked = num_before("acked")?;
+    Some((sent, acked))
 }
 
 // ----------------------------------------------------------------- hashing
@@ -932,8 +971,10 @@ fn passive_harvest(t: &Tools, cfg: &Cfg, target: &str, work: &Path, country: &st
         match join_traffic(&raw, Some(target)) {
             Some(t) => {
                 println!(
-                    "       {} EAPOL / {} reassociation / {} auth frames",
-                    t.eapol, t.reassoc, t.auth
+                    "       {} EAPOL / {} reassociation / {} auth frames, counted over the {} frames \
+                     that passed the radio's FCS check ({} were dropped as corrupt)",
+                    t.eapol, t.reassoc, t.auth,
+                    stats.frames.saturating_sub(stats.dropped), stats.dropped
                 );
                 println!("       {}", explain_join_traffic(&t));
             }
@@ -1037,8 +1078,11 @@ fn native_handshake(
     let inj = work.join("inject-rx.pcap");
     match inject_record(t, cfg.chan, country, &fp, frames.len(), 300, &inj) {
         Ok(o) => {
-            for l in o.lines().filter(|l| l.contains("sent ") || l.contains("acked")) {
-                println!("       {l}");
+            match parse_tx_ack(&o) {
+                Some((sent, acked)) => println!(
+                    "       sent {sent} frames, {acked} acknowledged by the hardware's tx status",
+                ),
+                None => println!("       tx status not reported by the driver"),
             }
             println!("       (0 acked is expected: mt76x2u reports no tx status ack without a");
             println!("        station entry. judge by the effect in the capture, not by that count.)");
@@ -1073,6 +1117,7 @@ fn native_handshake(
             println!("       {}", st.summary_line());
             listen.frames += st.frames;
             listen.bad_fcs += st.bad_fcs;
+            listen.dropped += st.dropped;
             listen.legacy += st.legacy;
             listen.ht += st.ht;
             listen.vht += st.vht;
@@ -1236,10 +1281,12 @@ pub fn classify_empty(target: &str, client: &str, stas: &[(String, String)], tar
 pub fn explain_empty(r: &EmptyReason, target: &str, client: &str, stats: &RadioStats) -> String {
     match r {
         EmptyReason::StillAssociated => format!(
-            "{client} is still associated to {target} after the deauths. Either the frames did not \
-             reach the AP (5 GHz at this range gives no TX confirmation on mt76x2u), or the BSS \
-             ignores unauthenticated deauth. Check the AP's PMF setting before concluding anything \
-             about it - see the RSN caps printed above."),
+            "{client} was still sending to {target} after the deauths, so this listen proves it \
+             stayed associated. Two causes fit and this run cannot separate them: our frames did not \
+             reach the AP, or the station discards an unauthenticated deauth. mt76x2u gives no \
+             tx-status ACK for a frame sent without a station entry, so 0 acked is not evidence \
+             either way. The AP's PMF setting is the first thing to rule out - see the RSN caps \
+             printed above; with mfpr=false the second cause is not available to it."),
         EmptyReason::Roamed(b) => format!(
             "{client} left {target}, so the deauth took effect, and reassociated to {b}, which this \
              tool can hear. the handshake is on that bssid, so the scope filter correctly dropped it. \
@@ -1255,11 +1302,12 @@ pub fn explain_empty(r: &EmptyReason, target: &str, client: &str, stats: &RadioS
                 )
             } else {
                 format!(
-                    "{client} was not seen again on {target}, but this capture decoded no high-rate \
-                     frames ({} frames, {} of them HT or above), and unicast data is exactly what goes \
-                     missing - measured on this card at roughly 6 of 200 known frames recovered. \
-                     absence here is weak evidence: the client may have stayed associated and simply \
-                     been inaudible. treat this run as inconclusive rather than as a roam.",
+                    "{client} was not seen again on {target}, but of the {} frames this capture took, \
+                     {} survived as HT or above, and unicast data is exactly what goes missing: this \
+                     card demodulates up to VHT80, so a client linked at 802.11ax or 160 MHz is not \
+                     audible to it in the least. absence here is weak evidence: the client may have \
+                     stayed associated and simply been inaudible. treat this run as inconclusive \
+                     rather than as a roam.",
                     stats.frames,
                     stats.ht + stats.vht + stats.he
                 )
@@ -1287,6 +1335,9 @@ pub struct RadioStats {
     pub ht: u64,
     pub vht: u64,
     pub he: u64,
+    /// Frames removed from the pcap before anything counted or converted them, because the radio had
+    /// already decided their bits were wrong.
+    pub dropped: u64,
 }
 
 impl RadioStats {
@@ -1304,13 +1355,28 @@ impl RadioStats {
         }
     }
 
-    /// One line, so the operator can see reception quality next to the result it qualifies.
+    /// One line, so the operator can see reception quality next to the result it qualifies. The
+    /// discard count is stated because it is the difference between a quiet network and a noisy
+    /// radio: corrupt frames decode into plausible beacons, auths and EAPOLs.
     pub fn summary_line(&self) -> String {
+        // The radio's own count and the number of frames we actually removed are two different
+        // measurements, and they are printed as two. When they differ, something between the driver
+        // and the file dropped or kept frames, and that is worth seeing rather than averaging away.
+        let corrupt = if self.dropped == self.bad_fcs {
+            format!("{} flagged corrupt ({:.0}%) and removed", self.bad_fcs, self.bad_fcs_percent())
+        } else {
+            format!(
+                "{} flagged corrupt ({:.0}%), {} of them removed",
+                self.bad_fcs,
+                self.bad_fcs_percent(),
+                self.dropped
+            )
+        };
         let mut s = format!(
-            "radio: {} frames, {} bad FCS ({:.0}%), legacy {} / HT {} / VHT {} / HE {}",
+            "radio: {} frames, {}, {} usable; legacy {} / HT {} / VHT {} / HE {}",
             self.frames,
-            self.bad_fcs,
-            self.bad_fcs_percent(),
+            corrupt,
+            self.frames.saturating_sub(self.dropped),
             self.legacy,
             self.ht,
             self.vht,
@@ -1318,9 +1384,9 @@ impl RadioStats {
         );
         if self.frames > 0 && !self.decoded_high_rate() {
             s.push_str(
-                " - no high-rate frames decoded, so unicast traffic (including any EAPOL) was \
-                 probably not received; treat an empty result as inconclusive, not as a property \
-                 of the network",
+                " - no frame at a high rate survived, and an EAPOL M1 comes down from the AP at \
+                 exactly such a rate, so an empty result here describes this reception, not the \
+                 network",
             );
         }
         s
@@ -1380,6 +1446,118 @@ pub fn read_pcap_any(b: &[u8]) -> Option<(u32, Vec<Vec<u8>>)> {
         i += 16 + incl;
     }
     Some((linktype, out))
+}
+
+/// Offset of the radiotap Flags byte inside a captured frame, or None when the header carries no
+/// Flags field.
+///
+/// The present bitmap is a CHAIN: bit 31 of a word means another u32 of bits follows it immediately,
+/// and the fields begin only after the whole chain. That is how Kismet carries its radiotap namespace,
+/// and it is what this driver writes - its frames start with three present words (0xa000402e,
+/// 0xa0000820, 0x00000820), so Flags lives at offset 16 here rather than at the textbook 8. Reading
+/// the first word alone lands inside the bitmap and finds no bad-FCS bit set in a file where tshark
+/// counts hundreds, which is precisely the failure this function exists to avoid.
+pub fn radiotap_flags_off(pkt: &[u8]) -> Option<usize> {
+    if pkt.len() < 8 || pkt[0] != 0 {
+        return None;
+    }
+    let itlen = u16::from_le_bytes([pkt[2], pkt[3]]) as usize;
+    if itlen < 8 || itlen > pkt.len() {
+        return None;
+    }
+    let word = |o: usize| -> Option<u32> {
+        if o + 4 > itlen || o + 4 > pkt.len() {
+            return None;
+        }
+        Some(u32::from_le_bytes([pkt[o], pkt[o + 1], pkt[o + 2], pkt[o + 3]]))
+    };
+    let first = word(4)?;
+    if first & 0x2 == 0 {
+        return None; // no Flags field to consult
+    }
+    let mut off = 4usize;
+    loop {
+        let w = word(off)?;
+        off += 4;
+        if w & 0x8000_0000 == 0 {
+            break;
+        }
+    }
+    // Only bit 0 (TSFT, 8 bytes, 8-byte aligned) can precede Flags in the first word.
+    if first & 0x1 != 0 {
+        if off % 8 != 0 {
+            off += 8 - off % 8;
+        }
+        off += 8;
+    }
+    if off + 1 > itlen {
+        return None;
+    }
+    Some(off)
+}
+
+/// Rewrite a radiotap pcap without the frames the radio itself marked as received with a bad FCS.
+/// Everything else is copied byte for byte - the linktype, the per-record timestamps and the frames
+/// themselves - so this cannot change what a later tool sees apart from removing known-garbage rows.
+/// Returns (bytes, kept, dropped); None when the file is not a radiotap pcap (our crafted frame files
+/// are linktype 105 and carry no flags to consult).
+pub fn strip_corrupt_frames(b: &[u8]) -> Option<(Vec<u8>, usize, usize)> {
+    let be = b.get(0..4)? == [0xa1, 0xb2, 0xc3, 0xd4];
+    if !be && b.get(0..4)? != [0xd4, 0xc3, 0xb2, 0xa1] {
+        return None;
+    }
+    let n32 = |x: &[u8]| -> u32 {
+        if be { u32::from_be_bytes([x[0], x[1], x[2], x[3]]) } else { u32::from_le_bytes([x[0], x[1], x[2], x[3]]) }
+    };
+    if n32(&b[20..24]) != 127 {
+        return None;
+    }
+    let mut o: Vec<u8> = b[0..24].to_vec();
+    let (mut kept, mut dropped, mut i) = (0usize, 0usize, 24usize);
+    while i + 16 <= b.len() {
+        let incl = n32(&b[i + 8..i + 12]) as usize;
+        if incl == 0 || incl > 65535 || i + 16 + incl > b.len() {
+            break; // truncated tail: keep what we have rather than invent frames
+        }
+        let rec = &b[i..i + 16 + incl];
+        if frame_is_corrupt(&b[i + 16..i + 16 + incl]) {
+            dropped += 1;
+        } else {
+            o.extend_from_slice(rec);
+            kept += 1;
+        }
+        i += 16 + incl;
+    }
+    Some((o, kept, dropped))
+}
+
+/// True when the driver flagged this frame's FCS as wrong. Bit 6 of the radiotap Flags field.
+pub fn frame_is_corrupt(pkt: &[u8]) -> bool {
+    match radiotap_flags_off(pkt) {
+        Some(o) => pkt[o] & 0x40 != 0,
+        None => false,
+    }
+}
+
+/// Replace a capture with its corrupt-frame-free copy, reporting how many frames went. A rewrite
+/// failure is not fatal: the original file is still usable, just noisier.
+fn sanitize_pcap(path: &Path) -> usize {
+    let Ok(bytes) = fs::read(path) else { return 0 };
+    let Some((clean, _kept, dropped)) = strip_corrupt_frames(&bytes) else { return 0 };
+    if dropped == 0 {
+        return 0;
+    }
+    let tmp = path.with_extension("pcap.tmp");
+    if fs::write(&tmp, &clean).is_err() {
+        return 0;
+    }
+    match fs::rename(&tmp, path) {
+        Ok(_) => dropped,
+        Err(_) => {
+            let _ = fs::remove_file(&tmp);
+            0
+        }
+    }
 }
 
 /// Strip the radiotap header, whose own length field is the only reliable way past it.
@@ -2016,6 +2194,24 @@ mod tests {
     }
 
     #[test]
+    fn a_shell_mentioning_the_helper_is_not_the_process_holding_the_card() {
+        // Observed while the tool itself was running: the harness launches commands through bash -c,
+        // so the helper's path appears in a command line that has nothing to do with the radio.
+        let helper = "20045 /Users/x/devel/kismet-src/.../userspace-wifi/uwifi -F /fw -c 6 capture \
+                      -T 300 -w /tmp/harvest.pcap";
+        let shell = "19381 /bin/bash -c source ~/.claude/shell-snapshots/snapshot.sh && \
+                     /Users/x/.../uwifi -c 6 capture";
+        assert!(is_helper_process(helper, "uwifi"), "the real helper must count");
+        assert!(!is_helper_process(shell, "uwifi"), "a shell is not a holder");
+        assert!(is_helper_process("801 mt76wland -D mt76", "mt76wland"));
+        assert!(is_helper_process(
+            "412 /opt/kismet/libexec/kismet_cap_usbwifi --list",
+            "kismet_cap_usbwifi"
+        ));
+        assert!(!is_helper_process("", "uwifi"), "an empty line names no process");
+    }
+
+    #[test]
     fn inject_budget_cannot_run_away() {
         // 4 frames at 300 ms must not be given an hour
         let d = Duration::from_millis(300 * 4 + 60_000);
@@ -2105,17 +2301,20 @@ mod tests {
             EmptyReason::ClientUnheard,
             EmptyReason::TargetGone,
         ];
-        let good_rx = RadioStats { frames: 1000, bad_fcs: 10, legacy: 500, ht: 400, vht: 100, he: 0 };
+        let good_rx = RadioStats { frames: 1000, bad_fcs: 10, legacy: 500, ht: 400, vht: 100, he: 0, dropped: 0 };
         let msgs: Vec<String> = reasons.iter().map(|r| explain_empty(r, &t, &c, &good_rx)).collect();
         let uniq: std::collections::HashSet<&String> = msgs.iter().collect();
         assert_eq!(uniq.len(), 4, "explanations collapsed into one: {msgs:?}");
         assert!(msgs[1].contains("cc:cc:cc:cc:cc:cc"), "must name the BSS to re-aim at");
-        assert!(msgs[0].contains("still associated"));
+        assert!(msgs[0].contains("stayed associated"), "{msg}", msg = msgs[0]);
+        // the message must not claim a cause this run cannot see
+        assert!(msgs[0].contains("cannot separate them"), "{}", msgs[0]);
 
-        // "client not seen" means different things depending on what the receiver can hear. Measured
-        // on this card: 6 of 200 known unicast frames recovered, so absence is weak evidence and the
-        // message must say so instead of reporting a roam that may not have happened.
-        let blind = RadioStats { frames: 900, bad_fcs: 120, legacy: 900, ht: 0, vht: 0, he: 0 };
+        // "client not seen" means different things depending on what the receiver can hear. This card
+        // tops out at VHT80 and the client it was tested against talks 802.11ax at 160 MHz, so most
+        // of its unicast is not demodulable here at all; absence is weak evidence and the message must
+        // say so instead of reporting a roam that may not have happened.
+        let blind = RadioStats { frames: 900, bad_fcs: 120, legacy: 900, ht: 0, vht: 0, he: 0, dropped: 120 };
         let weak = explain_empty(&EmptyReason::ClientUnheard, &t, &c, &blind);
         assert!(weak.contains("weak evidence"), "{weak}");
         assert!(weak.contains("inconclusive"), "{weak}");
@@ -2269,11 +2468,11 @@ mod tests {
         let st = parse_uwifi_summary(one);
         assert_eq!(
             st,
-            RadioStats { frames: 1396, bad_fcs: 23, legacy: 1362, ht: 34, vht: 0, he: 0 }
+            RadioStats { frames: 1396, bad_fcs: 23, legacy: 1362, ht: 34, vht: 0, he: 0, dropped: 0 }
         );
         assert!(st.decoded_high_rate());
         assert!((st.bad_fcs_percent() - 1.6).abs() < 0.1);
-        assert!(!st.summary_line().contains("inconclusive"));
+        assert!(!st.summary_line().contains("not the network"), "a good capture must not be hedged");
 
         // verbatim from a two-band hop: every channel zero except a few, nothing above legacy
         let hop = "173            5865            0        0        0        0        0        0          0\n\
@@ -2284,13 +2483,13 @@ mod tests {
         assert!(!h.decoded_high_rate(), "no HT/VHT/HE decoded");
         assert!((h.bad_fcs_percent() - 29.3).abs() < 0.2);
         let line = h.summary_line();
-        assert!(line.contains("inconclusive"), "{line}");
-        assert!(line.contains("probably not received"), "{line}");
+        assert!(line.contains("describes this reception"), "{line}");
+        assert!(line.contains("not the network"), "{line}");
 
         // junk and headers must not produce numbers
         let junk = parse_uwifi_summary("Injecting on 1\nsent 4 frames in 1.7s\n");
         assert_eq!(junk, RadioStats::default());
-        assert!(!junk.summary_line().contains("inconclusive"), "zero frames says nothing");
+        assert!(!junk.summary_line().contains("not the network"), "zero frames says nothing");
     }
 
     #[test]
@@ -2653,5 +2852,181 @@ exit 0
         assert!(scoped.iter().all(|l| l.starts_with("WPA*02*")), "expected a 4-way handshake");
         // and nothing for a different BSS may survive scoping
         assert!(scope_22000(&hashes, "de:ad:be:ef:00:01").is_empty());
+    }
+
+    /// radiotap with present bits 0 (TSFT) and 1 (Flags): 8 + 8 + 1 = 17 bytes, Flags at offset 16.
+    fn rt_frame(bad: bool, tsft: bool) -> Vec<u8> {
+        let present = if tsft { 0x3u32 } else { 0x2u32 };
+        let itlen: u16 = if tsft { 17 } else { 9 };
+        let mut p = vec![0u8; itlen as usize + 24];
+        p[2..4].copy_from_slice(&itlen.to_le_bytes());
+        p[4..8].copy_from_slice(&present.to_le_bytes());
+        if bad {
+            p[if tsft { 16 } else { 8 }] = 0x40;
+        }
+        p
+    }
+
+    fn pcap_of(linktype: u32, frames: &[Vec<u8>]) -> Vec<u8> {
+        let mut b: Vec<u8> = vec![0xd4, 0xc3, 0xb2, 0xa1];
+        b.extend_from_slice(&2u16.to_le_bytes());
+        b.extend_from_slice(&4u16.to_le_bytes());
+        b.extend_from_slice(&0u32.to_le_bytes());
+        b.extend_from_slice(&0u32.to_le_bytes());
+        b.extend_from_slice(&65535u32.to_le_bytes());
+        b.extend_from_slice(&linktype.to_le_bytes());
+        for (i, f) in frames.iter().enumerate() {
+            b.extend_from_slice(&(1_700_000_000u32 + i as u32 * 2).to_le_bytes());
+            b.extend_from_slice(&(i as u32 * 1000).to_le_bytes());
+            b.extend_from_slice(&(f.len() as u32).to_le_bytes());
+            b.extend_from_slice(&(f.len() as u32).to_le_bytes());
+            b.extend_from_slice(f);
+        }
+        b
+    }
+
+    #[test]
+    fn tx_status_is_read_from_the_drivers_own_punctuated_line() {
+        // Verbatim from `uwifi inject` on this card. A comma left in the comparison made every real
+        // run report "tx status not reported by the driver".
+        let l = "sent 4 frames in 1.7s, 4 status reports, 0 acked, 0 waits for queue space; \
+                 received 4902 frames\n";
+        assert_eq!(parse_tx_ack(l), Some((4, 0)));
+        let a = "sent 20 frames in 2.6s, 20 status reports, 17 acked, 0 waits for queue space; \
+                 received 813 frames\n";
+        assert_eq!(parse_tx_ack(a), Some((20, 17)));
+        assert_eq!(parse_tx_ack("Injecting on 124\n"), None);
+        assert_eq!(parse_tx_ack("status reports acked\n"), None, "words without numbers");
+    }
+
+    #[test]
+    fn a_namespaced_radiotap_header_is_walked_past_its_whole_present_chain() {
+        // The first 16 bytes of a real frame from this driver, verbatim: revision 0, pad 0, length 30,
+        // then THREE present words (each with bit 31 set except the last). A reader that assumes fields
+        // start right after the first word lands on 0x20 - the channel flags, not the radiotap flags -
+        // and concludes no frame in the file is corrupt.
+        let head = [
+            0x00u8, 0x00, 0x1e, 0x00, 0x2e, 0x40, 0x00, 0xa0, 0x20, 0x08, 0x00, 0xa0, 0x20, 0x08, 0x00,
+            0x00,
+        ];
+        let mut pkt = head.to_vec();
+        // The fields, first byte of each: flags 0x00, rate 2 (= 1 Mbps), channel 0x0985 = 2437 MHz.
+        pkt.extend_from_slice(&[0x00, 0x02, 0x85, 0x09]);
+        pkt.resize(30, 0);
+        assert_eq!(radiotap_flags_off(&pkt), Some(16));
+        assert!(!frame_is_corrupt(&pkt), "channel flags 0x20 must not read as bad FCS");
+        pkt[16] = 0x40;
+        assert!(frame_is_corrupt(&pkt), "the bad-FCS bit is at the end of the chain, not the textbook offset");
+    }
+
+    #[test]
+    fn corrupt_frames_are_removed_before_anything_counts_or_converts_them() {
+        // Measured on the live card: 584 of 4796 frames in a 60 s window arrived flagged as bad FCS,
+        // and EVERY auth, (re)association and EAPOL frame in that capture was one of them. A bit error
+        // in an 802.11 header decodes into a plausible frame with plausible-looking MACs, so the counts
+        // the tool reports were fabricated. This is the guard against reporting them again.
+        let good = rt_frame(false, true);
+        let bad = rt_frame(true, true);
+        let b = pcap_of(127, &[good.clone(), bad.clone(), good.clone()]);
+        let (out, kept, dropped) = strip_corrupt_frames(&b).expect("a radiotap pcap");
+        assert_eq!((kept, dropped), (2, 1), "wrong frames removed");
+        let (lt, frames) = read_pcap_any(&out).unwrap();
+        assert_eq!(lt, 127, "the linktype must survive, or tshark stops decoding 802.11");
+        assert_eq!(frames.len(), 2);
+        assert!(frames.iter().all(|f| !frame_is_corrupt(f)), "a flagged frame survived");
+        assert!(frames.iter().all(|f| f == &good), "an unflagged frame was altered");
+        // Records are copied byte for byte: the surviving timestamps are the originals (0 and 2 s),
+        // not re-synthesised. Rewriting them would make a capture look like one burst.
+        let ts = |off: usize| u32::from_le_bytes([out[off], out[off + 1], out[off + 2], out[off + 3]]);
+        let second = 24 + 16 + good.len(); // the surviving second record, with the middle one gone
+        assert_eq!((ts(24), ts(second)), (1_700_000_000, 1_700_000_004));
+        assert_eq!((ts(28), ts(second + 4)), (0, 2000), "sub-second timestamps were lost");
+    }
+
+    #[test]
+    fn the_flags_field_is_found_whether_or_not_tsft_precedes_it() {
+        // present bit 0 is TSFT (8 bytes, 8-aligned), so Flags sits at 16 with it and at 8 without.
+        assert_eq!(radiotap_flags_off(&rt_frame(false, true)), Some(16));
+        assert_eq!(radiotap_flags_off(&rt_frame(false, false)), Some(8));
+        assert!(frame_is_corrupt(&rt_frame(true, true)), "flag at 16 missed");
+        assert!(frame_is_corrupt(&rt_frame(true, false)), "flag at 8 missed");
+        assert!(!frame_is_corrupt(&rt_frame(false, true)));
+        assert!(!frame_is_corrupt(&rt_frame(false, false)));
+        // A header without a Flags field has nothing to consult; so does a plain 802.11 frame, which
+        // must never be guessed at from bytes that happen to look like a radiotap header.
+        let no_flags = {
+            let mut p = vec![0u8; 24];
+            p[2..4].copy_from_slice(&8u16.to_le_bytes());
+            p
+        };
+        assert_eq!(radiotap_flags_off(&no_flags), None);
+        assert!(!frame_is_corrupt(&no_flags));
+        assert_eq!(strip_corrupt_frames(&pcap_of(105, &[vec![0x00, 0x00, 0x00, 0x00]])), None);
+    }
+
+    #[test]
+    #[ignore = "needs /tmp/uwifi-cap/passive6.pcap (60 s on ch6, 2026-11-30)"]
+    fn today_capture_and_yesterday_fixture_agree_with_tshark() {
+        // passive6.pcap is the file where the artifact was found: 4796 frames, 584 flagged, and every
+        // auth / (re)association / EAPOL frame inside it was one of the 584.
+        let p = recorded("passive6.pcap");
+        let bytes = fs::read(&p).unwrap();
+        let (_c, kept, dropped) = strip_corrupt_frames(&bytes).expect("radiotap");
+        let total = read_pcap_any(&bytes).unwrap().1.len();
+        assert_eq!(kept + dropped, total);
+        assert_eq!(dropped, 584, "the count measured against tshark on 2026-11-30");
+        assert!(kept > 0);
+    }
+
+    #[test]
+    #[ignore = "needs the captures recorded from the MT7612U on 2026-11-29"]
+    fn a_capture_is_cleaned_on_the_way_out_not_only_in_theory() {
+        // Wiring, not arithmetic: `capture` must be the place frames get removed, so every consumer
+        // (survey, join counts, hcxpcapngtool) sees the same file. Guarding strip_corrupt_frames alone
+        // would leave a silently unwired helper.
+        let (t, dir) = replay_tools("clean");
+        let out = dir.join("cap.pcap");
+        let raw = fs::read(recorded("join.pcap")).unwrap();
+        let before = strip_corrupt_frames(&raw).expect("uwifi writes radiotap").2;
+        assert!(before > 0, "the fixture carries no corrupt frames, so this guard would be vacuous");
+        let st = capture(&t, Some(1), 2, "PL", &out).expect("the replay helper produces a capture");
+        assert_eq!(st.dropped, before as u64, "capture() removed a different number than it found");
+        let after = fs::read(&out).unwrap();
+        assert_eq!(
+            strip_corrupt_frames(&after).expect("still radiotap").2,
+            0,
+            "the pcap on disk still carries frames the radio flagged"
+        );
+        let kept = read_pcap_any(&after).unwrap().1.len();
+        assert_eq!(kept + before, read_pcap_any(&raw).unwrap().1.len(), "frames went missing");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore = "needs the captures recorded from the MT7612U on 2026-11-29"]
+    fn our_corrupt_frame_count_agrees_with_tsharks_radiotap_parser() {
+        // Two independent implementations of "read one byte out of a radiotap header": ours and
+        // Wireshark's. If the offset arithmetic is off by a field, the counts diverge immediately.
+        let p = recorded("join.pcap");
+        let bytes = fs::read(&p).unwrap();
+        let (_clean, kept, dropped) = strip_corrupt_frames(&bytes).expect("uwifi writes radiotap");
+        let total = read_pcap_any(&bytes).unwrap().1.len();
+        assert_eq!(kept + dropped, total, "frames went missing during the rewrite");
+        assert!(dropped > 0, "the fixture carries no corrupt frames, so this guard would be vacuous");
+        let t = PathBuf::from("tshark");
+        let args: Vec<String> = vec![
+            "-r".into(),
+            p.display().to_string(),
+            "-Y".into(),
+            "radiotap.flags.badfcs == 1".into(),
+            "-T".into(),
+            "fields".into(),
+            "-e".into(),
+            "frame.number".into(),
+        ];
+        let (o, e, ok) = capped(&t, &args, Duration::from_secs(120));
+        assert!(ok, "tshark failed to cross-check: {e}");
+        let theirs = o.lines().filter(|l| !l.trim().is_empty()).count();
+        assert_eq!(theirs, dropped, "our radiotap offset arithmetic disagrees with tshark");
     }
 }

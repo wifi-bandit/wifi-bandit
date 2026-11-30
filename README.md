@@ -33,7 +33,10 @@ Read off the host while `en0` was a client of it:
     in the standalone `uwifi inject -r`.
   - **Only one owner per card.** If `mt76wland` is running, Kismet/`uwifi` fail with
     `could not claim interface 0: Access denied` — check `pgrep -fl mt76` before debugging.
-  - Kali in UTM stays the fallback for monitor-mode TX until native injection is proven on air.
+  - Monitor-mode **TX is proven on air** (2026-11-29: 4 unicast deauths at −20 dBm on 2.4 GHz, the
+    client reauthenticated, and the resulting 4-way converted to a `WPA*02` digest). Kali in UTM is
+    the fallback for the *guest-only* attacks and for captures at distance, where the userspace
+    driver's downlink reception is the limiting factor — see "Reading a native failure correctly".
 - The 2.4 GHz beacon is **`LAB_WIFI_ROUTER_2.4`**, not `LAB_WIFI_ROUTER`; `--ssid LAB_WIFI_ROUTER`
   matches nothing. PMF is **optional, not required** (`wpa_mfp_required=0, supported=1`).
 - Plug it into a **direct port**, not the Genesys hub it was on (shared with webcam,
@@ -97,7 +100,7 @@ particular frame is not, and a wrong KDE fails silently — the AP simply never 
 looks exactly like a hardened network. Its empty result says so explicitly, because in a verdict
 tool that distinction is the whole point.
 
-Reading a native failure correctly — three different causes produce "nothing captured":
+Reading a native failure correctly — four different causes produce "nothing captured":
 
 - **`no frames at all were heard on channel N`** → the radio opened fine and the channel was empty.
   uwifi creates the pcap *lazily on the first frame*, so a missing file is not an error. This is not
@@ -107,8 +110,20 @@ Reading a native failure correctly — three different causes produce "nothing c
 - **A deauth that worked but produced no hash** → the client left and reassociated somewhere the
   follow-up listen could not see. `classify_empty` distinguishes *still associated* (frames had no
   effect — a real finding) from *roamed to a BSS we can hear* (re-run `--bssid <that>`) from
-  *client unheard* and *target gone*. On this mesh the client moves bands within minutes, and
-  802.11r fast transition (this network advertises `dot11r`) may carry no EAPOL 4-way at all.
+  *client unheard* and *target gone*. On this mesh the client moves bands within minutes.
+- **Counts that were never real.** `uwifi` writes frames it has already flagged **bad FCS** into the
+  pcap, and a bit error in an 802.11 header decodes into a plausible beacon, auth or EAPOL with
+  plausible MACs. Measured on 2026-11-30: 584 of 4 796 frames in a 60 s window were flagged, and
+  **every** auth, (re)association and EAPOL frame in that file was one of them — with the flags
+  removed the capture contained none. `capture` and `inject_record` now strip them in place and print
+  both numbers (`N flagged corrupt, N removed`), so a join count describes frames that existed.
+
+The receiver is directional, and this is the reason a harvest comes up empty more often than any
+network property: on a 25 s window locked to the channel this Mac is associated to (ch124, 802.11ax,
+160 MHz) the card decoded **142 data frames from the client and 1 addressed to it**, while 60 ping
+replies prove the downlink was there. An **EAPOL M1 comes from the AP**, so the missing half of every
+handshake is the half this card does not demodulate at distance — it worked on 2026-11-29 at −20 dBm
+on 2.4 GHz, where the AP's own downlink sits at legacy OFDM rates.
 
 If a native job reports `could not claim interface 0: Access denied`, that is **not** a permissions
 problem: another userspace driver owns the single-occupancy card. `pgrep -fl mt76` and stop the
