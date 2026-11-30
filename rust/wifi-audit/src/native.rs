@@ -125,7 +125,8 @@ pub fn is_helper_process(line: &str, pat: &str) -> bool {
     exe.rsplit('/').next().unwrap_or("") == pat
 }
 
-pub fn contention() -> Option<String> {
+/// Which processes currently own the single-occupancy card, as raw `pgrep` lines.
+pub fn holder_lines() -> Vec<String> {
     let mut holders: Vec<String> = Vec::new();
     for pat in ["mt76wland", "kismet_cap_usbwifi", "uwifi"] {
         let Ok(out) = Command::new("pgrep").args(["-fl", pat]).output() else { continue };
@@ -135,6 +136,38 @@ pub fn contention() -> Option<String> {
             }
         }
     }
+    holders
+}
+
+/// The parent pid of a process, as a string, or None if it is gone.
+fn parent_of(pid: &str) -> Option<String> {
+    let out = Command::new("ps").args(["-o", "ppid=", "-p", pid]).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if s.is_empty() {
+        None
+    } else {
+        Some(s)
+    }
+}
+
+/// A helper still running as a child of THIS process is ours - a capture that outlived the run that
+/// started it - not somebody else's driver. Counting it as contention would report our own leftover
+/// as a foreign holder, which is how this suite read as flaky for a day: the hardware tests need the
+/// card one at a time, and the parallel default made them take turns failing.
+fn is_own_child(line: &str) -> bool {
+    let me = std::process::id().to_string();
+    line.split_whitespace()
+        .next()
+        .map(|pid| parent_of(pid).as_deref() == Some(me.as_str()))
+        .unwrap_or(false)
+}
+
+pub fn contention() -> Option<String> {
+    let mut holders = holder_lines();
+    holders.retain(|l| !is_own_child(l));
     if holders.is_empty() {
         return None;
     }
@@ -898,26 +931,42 @@ pub fn join_traffic(pcap: &Path, bssid: Option<&str>) -> Option<JoinTraffic> {
 /// Turn join counts into the sentence the operator needs. Deliberately refuses to call FT-protected
 /// traffic "hardened" or "failed": on an 802.11r network no passive listen can produce a 4-way
 /// handshake, and reporting that as a tool failure would send the operator after the wrong thing.
-pub fn explain_join_traffic(t: &JoinTraffic) -> String {
+pub fn explain_join_traffic(t: &JoinTraffic, ft: &FtEvidence) -> String {
     if t.eapol > 0 && t.reassoc == 0 && t.auth == 0 {
         return "EAPOL frames were seen but no association traffic, so any handshake was incomplete \
                 in this window - widen --seconds."
             .to_string();
     }
     if t.eapol == 0 && (t.reassoc > 0 || t.auth > 0) {
-        // Two causes, and this tool CANNOT currently tell them apart: either the handshakes happened
-        // and the listen missed them (a 4-way is ~50 ms, and hopping spends most of its time on other
-        // channels), or the network uses 802.11r fast transition and reassociation genuinely carries
-        // no EAPOL exchange. Confirming the second needs the MDID inside the RSNXE, and tshark 4.6
-        // exposes no such field (`wlan.rsn.mdid` is invalid), so asserting it here would be a guess
-        // dressed as a finding. Say both, and say which action separates them.
+        // Whether the joins were fast-transition is now read off the frames (FTIE tag 55, Mobility
+        // Domain tag 54) rather than inferred from the absence of EAPOL, so the two causes can be
+        // told apart when the capture holds join frames at all.
+        if ft.fast_transition() {
+            return format!(
+                "{} reassociation and {} auth frames were heard and {} of the {} association requests \
+                 carry a fast-transition element (FTIE/MDID), so reassociation here does not run a \
+                 4-way handshake: no passive capture of this BSS will yield a 22000. that is a \
+                 property of the AP. a PMKID (RSNXE) capture is the remaining offline option{}",
+                t.reassoc, t.auth, ft.ftie.max(ft.mdid), ft.joins(),
+                if ft.pmkids > 0 {
+                    format!(", and {} were already offered in this window", ft.pmkids)
+                } else {
+                    " (none was offered in this window)".to_string()
+                }
+            );
+        }
+        if ft.joins() == 0 {
+            return format!(
+                "{} auth frames were heard but no readable (re)association request, so this window \
+                 cannot say whether joins used 802.11r. lock one channel and widen --seconds: a 4-way \
+                 handshake lasts about 50 ms, and a hopping listen spends most of its time elsewhere.",
+                t.auth
+            );
+        }
         return format!(
-            "clients joined ({} reassociation, {} auth) but no 4-way handshake was seen. two causes \
-             fit and they need different fixes: (a) the handshake happened and this listen missed it \
-             - a 4-way lasts about 50 ms, so lock one channel and listen longer rather than hopping; \
-             or (b) the AP uses 802.11r fast transition, where reassociation carries no EAPOL and no \
-             passive capture can yield a 22000. a long listen on one channel separates them: (a) then \
-             produces hashes, (b) does not.",
+            "clients joined ({} reassociation, {} auth) with no fast-transition element in any of \
+             those requests, so 802.11r is not the reason no 4-way handshake appeared - the handshake \
+             happened and this listen missed it. lock one channel (--chan N) and widen --seconds.",
             t.reassoc, t.auth
         );
     }
@@ -976,7 +1025,8 @@ fn passive_harvest(t: &Tools, cfg: &Cfg, target: &str, work: &Path, country: &st
                     t.eapol, t.reassoc, t.auth,
                     stats.frames.saturating_sub(stats.dropped), stats.dropped
                 );
-                println!("       {}", explain_join_traffic(&t));
+                let ft = ft_evidence(&raw, Some(target));
+                println!("       {}", explain_join_traffic(&t, &ft));
             }
             None => println!("       (could not decode the capture to explain the empty result)"),
         }
@@ -1634,6 +1684,132 @@ pub fn frame_bssid(frame: &[u8]) -> Option<String> {
 }
 
 /// Count the channels each BSS advertises, from the frames themselves.
+// ------------------------------------------------------- fast-transition / PMKID evidence
+
+/// What the association frames themselves say about 802.11r and about PMKID offers.
+///
+/// This exists because the earlier hedge was forced, not chosen: tshark 4.6 has no usable MDID
+/// field (`wlan.rsn.mdid` and `wlan.rsn.xsuite.*` are all rejected), so the tool could count joins
+/// but could not say whether a join was a fast-transition one - and "clients join without handshakes"
+/// then read as 802.11r when it could equally have been a missed capture. Elements are the frame,
+/// though: tag 54 (Mobility Domain), tag 55 (Fast BSS Transition) and tag 191 (RSNXE, which carries
+/// the PMKID list) are readable with the same IE walk that gives us the beacon channel.
+#[derive(Debug, Default, PartialEq)]
+pub struct FtEvidence {
+    pub assoc: usize,
+    pub reassoc: usize,
+    pub ftie: usize,
+    pub mdid: usize,
+    pub rsnxe: usize,
+    pub pmkids: usize,
+}
+
+impl FtEvidence {
+    pub fn joins(&self) -> usize {
+        self.assoc + self.reassoc
+    }
+
+    /// Only positive evidence counts: an absent FTIE in a frame we can read means no FT was used,
+    /// but a window with no readable join frames at all proves nothing either way.
+    pub fn fast_transition(&self) -> bool {
+        self.joins() > 0 && (self.ftie > 0 || self.mdid > 0)
+    }
+}
+
+/// The information elements of a management frame body, past its fixed parameters. An association
+/// request opens with capability (2) + listen interval (2); a reassociation request adds the current
+/// AP address (6) before the elements start.
+pub fn frame_ies(frame: &[u8], reassoc: bool) -> Option<&[u8]> {
+    let off = 24 + if reassoc { 10 } else { 4 };
+    if frame.len() <= off {
+        return None;
+    }
+    Some(&frame[off..])
+}
+
+/// First element with this ID, or None. A truncated element ends the walk rather than running past
+/// the captured length - corrupt frames are exactly what this parser has to survive.
+pub fn find_ie(ies: &[u8], tag: u8) -> Option<&[u8]> {
+    let mut i = 0usize;
+    while i + 2 <= ies.len() {
+        let l = ies[i + 1] as usize;
+        let end = i + 2 + l;
+        if end > ies.len() {
+            return None;
+        }
+        if ies[i] == tag {
+            return Some(&ies[i + 2..end]);
+        }
+        i = end;
+    }
+    None
+}
+
+/// PMKIDs offered inside an RSNXE: a 2-byte count followed by that many 16-octet PMKIDs. The count
+/// is capped by what the element actually holds, because a corrupt length would otherwise turn noise
+/// into a "a PMKID was offered" verdict.
+pub fn rsnxe_pmkids(payload: &[u8]) -> usize {
+    if payload.len() < 2 {
+        return 0;
+    }
+    let declared = u16::from_le_bytes([payload[0], payload[1]]) as usize;
+    let fits = (payload.len() - 2) / 16;
+    declared.min(fits)
+}
+
+/// Walk a capture and collect the element-level evidence above. `bssid` scopes it to one network:
+/// unscoped, a busy neighbour's fast-transition joins would be attributed to the target.
+pub fn ft_evidence(pcap: &Path, bssid: Option<&str>) -> FtEvidence {
+    let mut out = FtEvidence::default();
+    let Ok(bytes) = fs::read(pcap) else { return out };
+    let Some((linktype, frames)) = read_pcap_any(&bytes) else { return out };
+    for pkt in &frames {
+        if linktype == 127 {
+            if frame_is_corrupt(pkt) {
+                continue;
+            }
+        }
+        let Some(body) = (if linktype == 127 { strip_radiotap(pkt) } else { Some(pkt.as_slice()) })
+        else {
+            continue;
+        };
+        if body.len() < 24 {
+            continue;
+        }
+        let fc = u16::from_le_bytes([body[0], body[1]]);
+        if (fc >> 2) & 0x3 != 0 {
+            continue; // management only
+        }
+        let sub = (fc >> 4) & 0xF;
+        if sub != 0 && sub != 2 {
+            continue;
+        }
+        if let Some(want) = bssid {
+            if frame_bssid(body).as_deref() != Some(want) {
+                continue;
+            }
+        }
+        let reassoc = sub == 2;
+        if reassoc {
+            out.reassoc += 1;
+        } else {
+            out.assoc += 1;
+        }
+        let Some(ies) = frame_ies(body, reassoc) else { continue };
+        if find_ie(ies, 55).is_some() {
+            out.ftie += 1;
+        }
+        if find_ie(ies, 54).is_some() {
+            out.mdid += 1;
+        }
+        if let Some(x) = find_ie(ies, 191) {
+            out.rsnxe += 1;
+            out.pmkids += rsnxe_pmkids(x);
+        }
+    }
+    out
+}
+
 pub fn advertised_channels(pcap: &Path) -> std::collections::BTreeMap<String, std::collections::BTreeMap<u32, u32>> {
     let mut map = std::collections::BTreeMap::new();
     let Ok(bytes) = fs::read(pcap) else { return map };
@@ -2505,27 +2681,43 @@ mod tests {
         // tshark columns are: type_subtype <TAB> eapol.type
         let idle = parse_join_counts("0x0008\t\n0x0008\t\n");
         assert_eq!(idle, JoinTraffic { eapol: 0, auth: 0, reassoc: 0 });
-        assert!(explain_join_traffic(&idle).contains("no join activity"));
+        assert!(explain_join_traffic(&idle, &FtEvidence::default()).contains("no join activity"));
 
-        // fast transition: clients reassociate, and not one EAPOL frame exists to capture
+        // clients reassociate and no EAPOL exists to capture - which now has three distinct answers
+        // depending on what the join frames themselves carry
         let ft = parse_join_counts("0x0002\t\n0x0002\t\n0x000b\t\n");
         assert_eq!(ft, JoinTraffic { eapol: 0, auth: 1, reassoc: 2 });
-        let msg = explain_join_traffic(&ft);
-        // it must name BOTH candidate causes and the action that separates them - asserting fast
-        // transition outright would be a guess, since no available field proves it
-        assert!(msg.contains("802.11r fast transition"), "{msg}");
-        assert!(msg.contains("missed it"), "{msg}");
-        assert!(msg.contains("one channel"), "must say how to tell the causes apart: {msg}");
+
+        let seen = FtEvidence { assoc: 1, reassoc: 2, ..Default::default() };
+        let missed = explain_join_traffic(&ft, &seen);
+        assert!(missed.contains("802.11r is not the reason"), "{missed}");
+        assert!(missed.contains("lock one channel"), "{missed}");
+
+        let fast = FtEvidence { assoc: 1, reassoc: 2, ftie: 3, mdid: 3, rsnxe: 1, pmkids: 2 };
+        let yes = explain_join_traffic(&ft, &fast);
+        assert!(yes.contains("fast-transition element"), "{yes}");
+        assert!(yes.contains("will yield a 22000"), "must state the consequence: {yes}");
+        assert!(yes.contains("2 were already offered"), "must use the PMKID evidence: {yes}");
+
+        let fast_no_pmkid = FtEvidence { assoc: 1, reassoc: 2, ftie: 3, ..Default::default() };
+        assert!(
+            explain_join_traffic(&ft, &fast_no_pmkid).contains("none was offered"),
+            "the PMKID option must be qualified by what was seen"
+        );
+
+        // join counts with no readable request: honest about not knowing
+        let blind = explain_join_traffic(&ft, &FtEvidence::default());
+        assert!(blind.contains("cannot say"), "{blind}");
 
         // a genuine 4-way in progress but never completed
         let partial = parse_join_counts("\t3\n\t3\n\t1\n");
         assert_eq!(partial.eapol, 3);
-        assert!(explain_join_traffic(&partial).contains("incomplete"));
+        assert!(explain_join_traffic(&partial, &FtEvidence::default()).contains("incomplete"));
 
         // joins AND handshakes, just not for the pinned target
         let mixed = parse_join_counts("0x000b\t\n\t3\n\t3\n\t3\n\t3\n");
         assert_eq!(mixed, JoinTraffic { eapol: 4, auth: 1, reassoc: 0 });
-        assert!(explain_join_traffic(&mixed).contains("none completed for the pinned target"));
+        assert!(explain_join_traffic(&mixed, &FtEvidence::default()).contains("none completed for the pinned target"));
     }
 
     #[test]
@@ -2716,12 +2908,13 @@ exit 0
     #[test]
     #[ignore = "replays the captures recorded from the MT7612U on 2026-11-29"]
     fn run_with_finishes_a_native_handshake_job_end_to_end() {
-        // NOTE ON STABILITY: this drives the real tshark and the real hcxpcapngtool as child
-        // processes, so unlike the unit tests it depends on machine load. It failed three times in a
-        // row (exit 1) while live uwifi captures were running on the same machine, then passed 5/5 in
-        // parallel and 1/1 alone once they stopped. Reproduce with --test-threads=1 before believing a
-        // failure here; the exit code alone does not say which stage gave up, and the harness prints
-        // the job's own diagnostics on failure.
+        // WHY THIS LOOKED FLAKY, now explained: it drives the real helper, so it needs the card. The
+        // MT7612U has one owner at a time, and the hardware tests run in parallel with each other by
+        // default - one test's uwifi capture makes another's `preflight` come up empty and the job ends
+        // with exit 1. Observed directly on 2026-11-30 while this suite ran: a leftover
+        // `uwifi ... -c 1 capture -T 2` was named as the holder by the contention check, and
+        // `--test-threads=1` takes the whole suite from two failures to 90/90. Run the hardware tests
+        // serially; a parallel failure here says nothing about the code.
         recorded("join.pcap");
         recorded("inj.pcap");
         let (t, dir) = replay_tools("e2e");
@@ -2886,6 +3079,84 @@ exit 0
     }
 
     #[test]
+    fn fast_transition_is_read_off_the_frame_and_not_inferred_from_silence() {
+        // The claim this replaces was a hedge forced by a missing tshark field. Elements are in the
+        // frame, so the tool can now answer it: FTIE is tag 55, Mobility Domain 54, RSNXE 191.
+        let ap = [0xe0u8, 0x63, 0xda, 0x28, 0xa5, 0xce];
+        let ie = |tag: u8, v: &[u8]| -> Vec<u8> {
+            let mut o = vec![tag, v.len() as u8];
+            o.extend_from_slice(v);
+            o
+        };
+        let mgmt = |sub: u8, fixed: usize, ies: &[u8]| -> Vec<u8> {
+            let mut f: Vec<u8> = vec![sub << 4, 0, 0, 0]; // FC is little-endian: subtype is bits 4-7
+            f.extend_from_slice(&[0u8; 6]);
+            f.extend_from_slice(&[1u8; 6]);
+            f.extend_from_slice(&ap);
+            f.extend_from_slice(&0u16.to_le_bytes());
+            f.resize(24 + fixed, 0);
+            f.extend_from_slice(ies);
+            f
+        };
+        let cat = |parts: &[Vec<u8>]| -> Vec<u8> {
+            let mut o = Vec::new();
+            for p in parts {
+                o.extend_from_slice(p);
+            }
+            o
+        };
+        // RSNXE payload: 2-byte PMKID count, then two 16-octet PMKIDs
+        let mut x = vec![2u8, 0];
+        x.extend_from_slice(&[0xaau8; 32]);
+        let assoc = mgmt(
+            0,
+            4,
+            &cat(&[ie(0, b"LAB_WIFI"), ie(48, &[1, 0, 0x0f, 0xac, 0x02]), ie(191, &x)]),
+        );
+        let reassoc = mgmt(
+            2,
+            10,
+            &cat(&[ie(55, &[3, 0, 0]), ie(54, &[0x11, 0x22]), ie(0, b"LAB_WIFI")]),
+        );
+        // A beacon carrying an FTIE is the AP advertising FT, not a join: it must not count.
+        let beacon = mgmt(8, 12, &ie(55, &[3, 0, 0]));
+        let bytes = pcap_of(105, &[assoc, reassoc, beacon]);
+        let dir = std::env::temp_dir().join(format!("wa-ft-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("ft.pcap");
+        fs::write(&p, &bytes).unwrap();
+
+        let e = ft_evidence(&p, Some("02:00:5e:10:00:a3"));
+        assert_eq!(
+            e,
+            FtEvidence { assoc: 1, reassoc: 1, ftie: 1, mdid: 1, rsnxe: 1, pmkids: 2 }
+        );
+        assert!(e.fast_transition(), "an FTIE in a reassociation request is the proof");
+        // Scoping to another BSS must produce nothing, not the neighbour's evidence.
+        assert_eq!(ft_evidence(&p, Some("de:ad:be:ef:00:01"), ).joins(), 0);
+        // and a join frame with no FT elements is evidence of absence, which is the other answer
+        let plain = mgmt(2, 10, &ie(0, b"x"));
+        fs::write(&p, pcap_of(105, &[plain])).unwrap();
+        let e2 = ft_evidence(&p, Some("02:00:5e:10:00:a3"));
+        assert_eq!((e2.joins(), e2.ftie, e2.fast_transition()), (1, 0, false));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_rsnxe_length_is_capped_by_what_the_frame_holds() {
+        // A corrupt count must not become a "PMKID offered" verdict on its own.
+        assert_eq!(rsnxe_pmkids(&[2, 0]), 0, "count without the bytes to back it");
+        assert_eq!(rsnxe_pmkids(&[9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]), 1);
+        assert_eq!(rsnxe_pmkids(&[1, 0]), 0);
+        assert_eq!(rsnxe_pmkids(&[0, 0]), 0);
+        assert_eq!(rsnxe_pmkids(&[1]), 0, "shorter than the count field");
+        // find_ie stops at a truncated element instead of running past the capture
+        let ies = [48u8, 200, 1, 2, 3];
+        assert_eq!(find_ie(&ies, 48), None);
+        assert_eq!(find_ie(&[191, 2, 9, 0], 191).map(|v| rsnxe_pmkids(v)), Some(0));
+    }
+
+    #[test]
     fn tx_status_is_read_from_the_drivers_own_punctuated_line() {
         // Verbatim from `uwifi inject` on this card. A comma left in the comparison made every real
         // run report "tx status not reported by the driver".
@@ -2962,6 +3233,26 @@ exit 0
         assert_eq!(radiotap_flags_off(&no_flags), None);
         assert!(!frame_is_corrupt(&no_flags));
         assert_eq!(strip_corrupt_frames(&pcap_of(105, &[vec![0x00, 0x00, 0x00, 0x00]])), None);
+    }
+
+    #[test]
+    #[ignore = "needs /tmp/uwifi-cap recorded from the MT7612U on 2026-11-29 and 2026-11-30"]
+    fn the_recorded_joins_used_no_fast_transition_at_all() {
+        // Measured against a second implementation (a standalone Python IE walker) that produced these
+        // same numbers. join.pcap is the capture that DID yield a working WPA*02 hash on 2026-11-29:
+        // two clean association requests, no FTIE, no MDID, no RSNXE. So the "probably 802.11r" story
+        // told earlier that day is disproved on the very file that worked - the handshakes there were
+        // ordinary 4-way exchanges, and the empty windows today contain no readable join frame at all.
+        let j = ft_evidence(&recorded("join.pcap"), None);
+        assert_eq!((j.assoc, j.reassoc), (2, 0), "join.pcap: {j:?}");
+        assert_eq!((j.ftie, j.mdid, j.rsnxe, j.pmkids), (0, 0, 0, 0), "{j:?}");
+        assert!(!j.fast_transition());
+        let l = ft_evidence(&recorded("live.pcap"), None);
+        assert_eq!((l.assoc, l.reassoc), (10, 0), "live.pcap: {l:?}");
+        assert_eq!((l.ftie, l.mdid), (0, 0), "{l:?}");
+        // today's ch6 window: after the corrupt frames go, no join frame remains
+        let p = ft_evidence(&recorded("passive6.pcap"), None);
+        assert_eq!(p, FtEvidence::default(), "passive6 still reports joins: {p:?}");
     }
 
     #[test]
