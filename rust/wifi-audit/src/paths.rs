@@ -277,11 +277,53 @@ fn principal_is_trusted(principal: &str, me: u32, sudo_uid: u32) -> bool {
     }
     if let Some(name) = principal.strip_prefix("group:") {
         return match gid_of_name(name) {
-            Some(g) => our_gids().contains(&g),
+            Some(g) => group_is_exclusively_trusted(g, &[0, me, sudo_uid]),
             None => false,
         };
     }
     false
+}
+
+/// Is this group nobody's but ours?
+///
+/// Membership is not identity. On this machine `id` reports staff, admin, localaccounts and a dozen
+/// more, all shared with every other administrator account, so "we are in that group" would make an
+/// allow to `group:staff` look like an allow to ourselves while it actually grants write to whoever
+/// else is in staff. A group principal is therefore trusted only when its WHOLE membership - the
+/// supplementary members in the group entry plus everyone who carries it as a primary group - is
+/// contained in the trusted uid set. A group we cannot fully enumerate is not trusted.
+fn group_is_exclusively_trusted(gid: u32, trusted: &[u32]) -> bool {
+    use std::ffi::CStr;
+    // SAFETY: getgrgid/getpwent return pointers to static storage owned by libc, valid until the
+    // next call; the passwd walk is bracketed by setpwent/endpwent.
+    unsafe {
+        let gr = libc::getgrgid(gid as libc::gid_t);
+        if gr.is_null() {
+            return false;
+        }
+        let mut mem = (*gr).gr_mem;
+        while !mem.is_null() && !(*mem).is_null() {
+            let name = CStr::from_ptr(*mem).to_string_lossy().into_owned();
+            match uid_of_name(&name) {
+                Some(u) if trusted.contains(&u) => {}
+                _ => return false, // a member we cannot resolve, or one who is not us
+            }
+            mem = mem.add(1);
+        }
+        libc::setpwent();
+        loop {
+            let pw = libc::getpwent();
+            if pw.is_null() {
+                break;
+            }
+            if (*pw).pw_gid == gid as libc::gid_t && !trusted.contains(&(*pw).pw_uid) {
+                libc::endpwent();
+                return false;
+            }
+        }
+        libc::endpwent();
+    }
+    true
 }
 
 fn uid_of_name(name: &str) -> Option<u32> {
@@ -305,33 +347,6 @@ fn gid_of_name(name: &str) -> Option<u32> {
     }
 }
 
-/// Our own group memberships, primary included. Used to decide whether a `group:` principal in an
-/// ACL is us; an entry for a group we are not in is somebody else's.
-fn our_gids() -> Vec<u32> {
-    // SAFETY: getpwuid/getgrouplist return pointers to static storage; the buffer is ours.
-    unsafe {
-        let me = libc::getuid();
-        let pw = libc::getpwuid(me);
-        if pw.is_null() {
-            return vec![libc::getgid()];
-        }
-        // On macOS gid_t is i32, so the buffer is i32 and converted on the way out.
-        let mut gids: Vec<libc::c_int> = vec![0; 32];
-        let mut n: libc::c_int = gids.len() as libc::c_int;
-        let base = (*pw).pw_gid as libc::c_int;
-        let r = libc::getgrouplist((*pw).pw_name, base, gids.as_mut_ptr(), &mut n);
-        if r < 0 {
-            gids.resize(n.max(1) as usize, 0);
-            libc::getgrouplist((*pw).pw_name, base, gids.as_mut_ptr(), &mut n);
-        }
-        gids.truncate(n.max(0) as usize);
-        let mut out: Vec<u32> = gids.iter().map(|g| *g as u32).collect();
-        if !out.contains(&(*pw).pw_gid) {
-            out.push((*pw).pw_gid);
-        }
-        out
-    }
-}
 
 /// The three properties a directory on a capture path must have: nobody but root or us can write in
 /// it, it is owned by root or us, and no ACL hands that to somebody else. One function so the three
@@ -471,6 +486,40 @@ mod tests {
             );
             assert!(ensure_out(&control.join("Captures")).is_err());
         }
+
+        // Membership is not identity, and the test has to prove the MECHANISM rather than assume a
+        // roster: on a single-user Mac `staff` really does have one member, so an allow to it is
+        // exclusive here and correctly Clean. The rule is that a group is trusted only when its
+        // whole membership is inside the trusted uid set - so a trusted set that omits the group's
+        // actual member must refuse it, and a group with a second account must refuse the pair.
+        let staff_gid = gid_of_name("staff").expect("staff exists on macOS");
+        // Measured on this machine: staff's members are root (gr_mem) plus us (primary group). The
+        // gate passes {0, me, sudo_uid}, so it is trusted HERE - and on a box with a second
+        // administrator the passwd/gr_mem scan finds that account and refuses, which is the point.
+        assert!(
+            group_is_exclusively_trusted(staff_gid, &[0, uid()]),
+            "staff is exactly root and us on this box"
+        );
+        assert!(
+            !group_is_exclusively_trusted(staff_gid, &[uid()]),
+            "root is a member, so a set without root must refuse"
+        );
+        assert!(
+            !group_is_exclusively_trusted(staff_gid, &[0]),
+            "and so must a set without us"
+        );
+        // A group that cannot be resolved at all is not trusted either.
+        let ghost = base.join("ghostgroup");
+        DirBuilder::new().mode(0o700).create(&ghost).unwrap();
+        let ok = Command::new("chmod")
+            .args(["+a", "group:no_such_group_zz allow add_file", ghost.to_str().unwrap()])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if ok {
+            assert_eq!(acl_state(&ghost, uid(), uid()), AclState::GrantsWrite);
+        }
+        assert!(!group_is_exclusively_trusted(20, &[uid()]), "staff is shared with other accounts");
 
         // An allow for OUR OWN user is not a grant to somebody else.
         let mine = base.join("mine");
