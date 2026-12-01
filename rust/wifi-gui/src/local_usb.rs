@@ -55,7 +55,7 @@ fn exe_ok(p: &PathBuf) -> bool {
 
 /// Look for a binary in PATH plus the usual package dirs (Finder and Terminal give GUI apps very
 /// different search paths, which is why a plain `which` lookup lies here).
-fn find_in_path(name: &str) -> Option<PathBuf> {
+pub(super) fn find_in_path(name: &str) -> Option<PathBuf> {
     let path = env::var_os("PATH").unwrap_or_default();
     env::split_paths(&path)
         .chain(["/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin"].map(PathBuf::from))
@@ -89,6 +89,32 @@ pub fn uwifi_path() -> Option<PathBuf> {
         }
     }
     None
+}
+
+/// The registry exposes the exclusive claimant even when process enumeration is unavailable.
+/// Query interface nodes at depth one: ordinary device-level user clients can be shared.
+pub(super) fn exclusive_owner() -> Option<String> {
+    let report = Command::new("/usr/sbin/ioreg")
+        .args(["-r", "-c", "IOUSBHostInterface", "-d", "1", "-l", "-w0"])
+        .output().ok()?;
+    if !report.status.success() { return None; }
+    mt7612u_owner(&String::from_utf8_lossy(&report.stdout)).map(str::to_owned)
+}
+
+fn mt7612u_owner(registry: &str) -> Option<&str> {
+    let mut matching = registry.split("\n+-o ").filter_map(|interface| {
+        let field = |key: &str| interface.lines().find_map(|line| {
+            let (name, value) = line.trim().split_once(" = ")?;
+            (name == key).then(|| value.trim_matches('"'))
+        });
+        (field("\"idVendor\"") == Some("3725")
+            && field("\"idProduct\"") == Some("30226")
+            && field("\"bInterfaceNumber\"") == Some("0"))
+            .then(|| field("\"UsbExclusiveOwner\""))
+    });
+    let owner = matching.next()??;
+    // The driver's index cannot identify which one owns this name on a multi-adapter Mac.
+    if matching.next().is_some() { None } else { Some(owner) }
 }
 
 /// Does this `pgrep -fl` line name a process that really owns the USB card? `build/sim/mt76wland`
@@ -166,7 +192,7 @@ impl Check {
                 let _ = tx.send(Report {
                     adapters: registry_count(),
                     uwifi: uwifi_path(),
-                    holder: card_holder(),
+                    holder: exclusive_owner().or_else(card_holder),
                     tools: ["tshark", "hcxpcapngtool", "hashcat"]
                         .iter()
                         .map(|t| (t.to_string(), find_in_path(t)))
@@ -234,6 +260,19 @@ impl Check {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exclusive_owner_is_specific_to_the_interface_and_device() {
+        let interface = |vendor, product, number, owner: &str| format!(
+            "+-o USB interface\n  \"idVendor\" = {vendor}\n  \"idProduct\" = {product}\n  \"bInterfaceNumber\" = {number}\n  \"UsbExclusiveOwner\" = \"{owner}\""
+        );
+        let other = interface(1, 30226, 0, "other");
+        let wifi = interface(3725, 30226, 0, "pid 123, mt76wland");
+        let registry = format!("{other}\n{wifi}\n{}", interface(3725, 30226, 1, "other"));
+        assert_eq!(mt7612u_owner(&registry), Some("pid 123, mt76wland"));
+        assert_eq!(mt7612u_owner(&format!("{registry}\n{wifi}")), None);
+        assert_eq!(mt7612u_owner(&other), None);
+    }
 
     #[test]
     fn counts_only_pairs_on_the_same_device() {

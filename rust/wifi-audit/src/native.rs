@@ -51,7 +51,7 @@ use std::thread::{self, sleep};
 use std::time::{Duration, Instant};
 
 use crate::{
-    akm_suites, aps_to_json, build_verdict, check_outdir, is_untrusted_ch, make_work, newest,
+    akm_suites, aps_to_json, build_verdict, check_outdir, make_work, newest,
     normalize_mac, pick_target, pmf_from_rsn_cap, print_verdict, resolve, sanitize, scope_22000,
     suites_to_akm, verify_work_dir, which, write_secure, Akm, Ap, Cfg, Resolution,
 };
@@ -305,36 +305,7 @@ pub fn channel_to_freq(c: u32) -> Option<u32> {
 
 // ----------------------------------------------------------------- survey decoding
 
-/// `radiotap.dbm_antsignal` renders one value per chain ("-24,-25,-28"). airodump's PWR column is the
-/// best signal seen, so take the maximum (least negative) instead of whichever chain came first.
-pub fn signal_of(list: &str) -> Option<i32> {
-    list.split(',').filter_map(|v| v.trim().parse::<i32>().ok()).max()
-}
-
-/// tshark renders `wlan.ssid` as HEX. That suits us: an SSID is 0-32 arbitrary octets, and hex means
-/// no lossy UTF-8 guessing happens before we apply our OWN rules. The rejection predicate is the one
-/// parse_ap_row uses, so the two backends cannot disagree about a hostile ESSID.
-pub fn decode_ssid(hex: &str) -> Option<String> {
-    let h = hex.trim();
-    if h.is_empty() {
-        return Some(String::new()); // cloaked APs are legitimately nameless
-    }
-    if h.len() > 64 || !h.len().is_multiple_of(2) || !h.chars().all(|c| c.is_ascii_hexdigit()) {
-        return None;
-    }
-    let mut b = Vec::with_capacity(h.len() / 2);
-    for i in (0..h.len()).step_by(2) {
-        b.push(u8::from_str_radix(&h[i..i + 2], 16).ok()?);
-    }
-    if b.len() > 32 {
-        return None;
-    }
-    let s = String::from_utf8_lossy(&b).into_owned();
-    if s.chars().any(is_untrusted_ch) {
-        return None;
-    }
-    Some(s)
-}
+use wifi_audit::survey::{decode_ssid, signal_of};
 
 pub fn hex_u32(s: &str) -> Option<u32> {
     let t = s.trim().trim_start_matches("0x").trim_start_matches("0X");

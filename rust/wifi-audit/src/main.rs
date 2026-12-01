@@ -321,23 +321,7 @@ fn fixed_token(field: &str, set: &[&str]) -> String {
     String::new()
 }
 
-/// One predicate for "this character must never reach a terminal or a record boundary",
-/// so sanitize() and the ESSID rejection cannot drift apart. Covers C0/C1 + DEL, the
-/// zero-width and bidi controls, line/paragraph separators, and the BOM. A lone
-/// U+202E (RIGHT-TO-LEFT OVERRIDE) is enough to make a hostile ESSID print as something
-/// other than what it is on your terminal.
-fn is_untrusted_ch(c: char) -> bool {
-    let u = c as u32;
-    u < 0x20
-        || (0x7f..=0x9f).contains(&u)
-        || (0x200b..=0x200f).contains(&u)
-        || (0x202a..=0x202e).contains(&u)
-        || u == 0x2028
-        || u == 0x2029
-        || (0x2066..=0x2069).contains(&u)
-        || u == 0xfeff
-        || (0xfff9..=0xfffb).contains(&u)
-}
+use wifi_audit::survey::is_untrusted_ch;
 
 pub fn sanitize(s: &str) -> String {
     s.chars().map(|c| if is_untrusted_ch(c) { '.' } else { c }).collect()

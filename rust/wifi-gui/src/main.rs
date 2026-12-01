@@ -44,6 +44,8 @@ use wifi_audit::paths::{default_out, ensure_out};
 mod interface;
 #[cfg(target_os = "macos")]
 mod local_usb;
+#[cfg(target_os = "macos")]
+mod live_survey;
 
 // ---------------------------------------------------------------- command building
 
@@ -71,13 +73,11 @@ fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
-/// Is the native backend even possible here? True only on macOS and only when the userspace
-/// driver binary can be found - the point is that the GUI does not offer a radio path that would
-/// fail on first use.
+/// Live uses the MT76 service. The one-shot backend uses the standalone driver.
 fn native_available() -> bool {
     #[cfg(target_os = "macos")]
     {
-        local_usb::uwifi_path().is_some()
+        live_survey::available() || local_usb::uwifi_path().is_some()
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -572,6 +572,8 @@ struct App {
     toolbar: Option<interface::Toolbar>,
     #[cfg(target_os = "macos")]
     usb_check: local_usb::Check,
+    #[cfg(target_os = "macos")]
+    live_survey: Option<live_survey::Session>,
     audit_tools: Option<interface::AuditTools>,
     view: interface::View,
     survey_error: Option<String>,
@@ -635,6 +637,8 @@ impl Default for App {
             toolbar: None,
             #[cfg(target_os = "macos")]
             usb_check: local_usb::Check::default(),
+            #[cfg(target_os = "macos")]
+            live_survey: None,
             audit_tools: None,
             view: interface::View::Survey,
             survey_error: None,
@@ -696,6 +700,13 @@ impl Default for App {
 }
 
 impl App {
+    fn live_radio_busy(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        { self.live_survey.as_ref().is_some_and(live_survey::Session::running) }
+        #[cfg(not(target_os = "macos"))]
+        { false }
+    }
+
     fn record_event(&mut self, title: impl Into<String>) {
         if self.events.len() >= 200 {
             self.events.pop_front();
@@ -756,7 +767,7 @@ impl App {
         // A live survey re-runs itself. Each pass is a fresh capture window with the firmware loaded
         // again, so there is a gap of a couple of seconds between them - visible as the pass counter,
         // not hidden.
-        if self.live && self.last_action == Some(Action::Scan) && ok {
+        if self.live && !self.native && self.last_action == Some(Action::Scan) && ok {
             self.passes += 1;
             self.start(Action::Scan);
         }
@@ -895,7 +906,7 @@ impl App {
     }
 
     fn start(&mut self, action: Action) {
-        if self.busy {
+        if self.busy || self.live_radio_busy() {
             self.push("busy - wait for the current job");
             return;
         }

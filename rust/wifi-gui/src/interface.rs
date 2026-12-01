@@ -63,6 +63,21 @@ fn radio_mark(ui: &mut Ui, size: f32, color: Color32) {
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain(ctx);
+        #[cfg(target_os = "macos")]
+        if let Some(session) = &mut self.live_survey {
+            let was_running = session.running();
+            session.poll();
+            if session.running() {
+                ctx.request_repaint_after(std::time::Duration::from_millis(250));
+            } else if was_running {
+                let message = session
+                    .error
+                    .clone()
+                    .unwrap_or_else(|| "Live survey stopped".into());
+                self.record_event(&message);
+                self.push(message);
+            }
+        }
         let compact = ctx.screen_rect().width() < 850.0;
         #[cfg(target_os = "macos")]
         let native_navigation = self.toolbar.is_some();
@@ -104,9 +119,15 @@ impl eframe::App for App {
                     ui.label(RichText::new(radio).size(12.0).color(p.secondary));
                     ui.separator();
                     ui.label(
-                        RichText::new(if self.busy { "Radio busy" } else { "Idle" })
-                            .size(12.0)
-                            .color(p.secondary),
+                        RichText::new(if self.live_radio_busy() {
+                            "Live survey"
+                        } else if self.busy {
+                            "Radio busy"
+                        } else {
+                            "Idle"
+                        })
+                        .size(12.0)
+                        .color(p.secondary),
                     );
                     let dir = if self.native {
                         &self.local_out
@@ -119,6 +140,14 @@ impl eframe::App for App {
                         dir
                     };
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if self.live_radio_busy() {
+                            ui.label(
+                                RichText::new("Listening only")
+                                    .size(12.0)
+                                    .color(p.secondary),
+                            );
+                            return;
+                        }
                         ui.add(
                             egui::Label::new(
                                 RichText::new(format!("Captures  ·  {dir}"))
@@ -203,7 +232,14 @@ impl App {
             ui.horizontal_top(|ui| {
                 ui.vertical(|ui| {
                     ui.set_width(details_width);
-                    ui.label(title(if self.native { "This Mac" } else { "Kali guest" }, 14.0));
+                    ui.label(title(
+                        if self.native {
+                            "This Mac"
+                        } else {
+                            "Kali guest"
+                        },
+                        14.0,
+                    ));
                     if self.native {
                         ui.label(
                             RichText::new("MT7612U · userspace driver")
@@ -222,21 +258,57 @@ impl App {
                         );
                     }
                     ui.label(
-                        RichText::new(format!("Survey duration  ·  {} s", self.seconds))
+                        RichText::new(if self.live_radio_busy() {
+                            "Continuous passive survey".into()
+                        } else {
+                            format!("Scan duration  ·  {} s", self.seconds)
+                        })
                         .size(12.0)
                         .color(p.secondary),
                     );
                 });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let enabled = !self.busy && (self.native || !self.guest.trim().is_empty());
-                    // Live re-runs the whole survey window after window. It is a toggle with a stated
-                    // cost, not a background thread: the radio reloads its firmware between passes, so
-                    // the coverage has gaps, and pretending otherwise would misreport what was heard.
-                    let live_label = if self.live { "Live · running" } else { "Live" };
-                    if ui
-                        .selectable_label(self.live, live_label)
-                        .on_hover_text("Re-run the survey continuously. Each pass is a fresh capture window; a network that stops being heard disappears from the list.")
-                        .clicked()
+                    let enabled = !self.busy
+                        && !self.live_radio_busy()
+                        && (self.native || !self.guest.trim().is_empty());
+                    #[cfg(target_os = "macos")]
+                    if self.native {
+                        let running = self.live_radio_busy();
+                        let stopping = self
+                            .live_survey
+                            .as_ref()
+                            .is_some_and(|s| s.running() && s.stopping);
+                        let label = if stopping {
+                            "Stopping…"
+                        } else if running {
+                            "Stop Live"
+                        } else {
+                            "Live"
+                        };
+                        if ui
+                            .add_enabled(
+                                !self.busy && !stopping,
+                                Button::new(label).selected(running),
+                            )
+                            .on_hover_text("Read Wi-Fi observations from the MT76 service on this Mac.")
+                            .clicked()
+                        {
+                            if running {
+                                self.live_survey.as_mut().unwrap().stop();
+                            } else {
+                                self.live = false;
+                                self.live_survey =
+                                    Some(super::live_survey::Session::start());
+                                self.record_event("Live survey started");
+                                ui.ctx().request_repaint();
+                            }
+                        }
+                    }
+                    if !self.native
+                        && ui
+                            .selectable_label(self.live, "Live")
+                            .on_hover_text("Repeat the guest survey until stopped.")
+                            .clicked()
                     {
                         self.live = !self.live;
                         if self.live && !self.busy {
@@ -260,6 +332,10 @@ impl App {
                             )
                             .clicked()
                         {
+                            #[cfg(target_os = "macos")]
+                            {
+                                self.live_survey = None;
+                            }
                             self.start(Action::Scan);
                         }
                     });
@@ -267,6 +343,15 @@ impl App {
             });
         });
         ui.add_space(14.0);
+        #[cfg(target_os = "macos")]
+        if self.native
+            && let Some(session) = &self.live_survey
+        {
+            if live_results(ui, session) {
+                self.live_survey = None;
+            }
+            return;
+        }
         if let Some(reason) = &self.survey_error {
             let reason = reason.clone();
             sheet(ui, |ui| {
@@ -819,7 +904,11 @@ impl App {
                     "Radio backend",
                     "This Mac drives the MT7612U with the userspace mt76x2u driver: no VM, no root. PMKID stays on the guest.",
                     |ui, _id| {
-                        segmented(ui, &mut self.native, &[(true, "This Mac"), (false, "Kali guest")]);
+                        ui.add_enabled_ui(!self.busy && !self.live_radio_busy(), |ui| {
+                            let old = self.native;
+                            segmented(ui, &mut self.native, &[(true, "This Mac"), (false, "Kali guest")]);
+                            if old != self.native { self.live = false; }
+                        });
                     },
                 );
                 if self.native {
@@ -874,7 +963,7 @@ impl App {
             }
             return;
         }
-        let busy = self.busy;
+        let busy = self.busy || self.live_radio_busy();
         sheet(ui, |ui| {
             ui.label(title("Guest configuration", 20.0));
             ui.separator();
@@ -952,6 +1041,97 @@ impl App {
             });
         });
     }
+}
+
+#[cfg(target_os = "macos")]
+fn live_results(ui: &mut Ui, session: &super::live_survey::Session) -> bool {
+    let p = Palette::of(ui);
+    let sample = session.snapshot();
+    let now = session.ended.unwrap_or_else(std::time::Instant::now);
+    let mut dismiss = false;
+    ui.horizontal(|ui| {
+        ui.heading(if session.running() {
+            "Live access points"
+        } else {
+            "Last live survey"
+        });
+        if !session.running() {
+            dismiss = ui.button("Close results").clicked();
+        }
+    });
+    if let Some(error) = &session.error {
+        ui.colored_label(p.error, error);
+    }
+    if !sample.status.is_empty() {
+        ui.label(sample.status);
+    }
+    if sample.networks.is_empty() {
+        ui.label(if session.running() {
+            "Waiting for network observations…"
+        } else {
+            "No networks observed."
+        });
+        return dismiss;
+    }
+    let name_width = (ui.available_width() - 230.0).clamp(120.0, 360.0);
+    egui::Grid::new("live_beacons")
+        .striped(true)
+        .spacing([16.0, 8.0])
+        .show(ui, |ui| {
+            for label in [
+                "Access point",
+                "Channel",
+                "Signal",
+                if session.running() {
+                    "Last seen"
+                } else {
+                    "Age at stop"
+                },
+            ] {
+                ui.strong(label);
+            }
+            ui.end_row();
+            for (bssid, ap) in &sample.networks {
+                ui.vertical(|ui| {
+                    ui.set_width(name_width);
+                    let name = if ap.name.is_empty() {
+                        "Hidden network"
+                    } else {
+                        &ap.name
+                    };
+                    ui.add(egui::Label::new(name).truncate())
+                        .on_hover_text(name);
+                    ui.label(
+                        RichText::new(bssid)
+                            .monospace()
+                            .size(12.0)
+                            .color(p.secondary),
+                    );
+                });
+                ui.label(ap.channel.map_or_else(|| "—".into(), |ch| ch.to_string()));
+                ui.label(
+                    ap.signal
+                        .map_or_else(|| "—".into(), |dbm| format!("{dbm} dBm")),
+                );
+                ui.label(format!(
+                    "{} s ago",
+                    now.saturating_duration_since(ap.seen).as_secs()
+                ));
+                ui.end_row();
+            }
+        });
+    if !sample.frequencies.is_empty() {
+        ui.add_space(8.0);
+        ui.collapsing("Last beacon by receive frequency", |ui| {
+            for (mhz, seen) in &sample.frequencies {
+                ui.label(format!(
+                    "{mhz} MHz   ·   {} s ago",
+                    now.saturating_duration_since(*seen).as_secs()
+                ));
+            }
+        });
+    }
+    dismiss
 }
 
 fn segmented<T: Copy + PartialEq>(ui: &mut Ui, value: &mut T, choices: &[(T, &str)]) {

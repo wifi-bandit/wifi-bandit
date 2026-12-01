@@ -82,10 +82,14 @@ Not created yet. Build it through UTM's **New VM wizard**, not a hand-written bu
   individually addressable inside the group, because a deauth needs one BSSID and one channel. Two
   cloaked (empty-SSID) BSSIDs are deliberately **not** merged into one "hidden network" row — they may
   have different owners.
-- **Live survey.** Re-runs the window after window. Each pass *replaces* the list, so a BSS that
-  stops being heard disappears; selection is re-found by BSSID and the ownership marks survive. There
-  is a short gap per pass while the firmware reloads — the pass counter is shown, the gap is not
-  hidden.
+- **Live survey on this Mac.** Choose **This Mac → Live** with the MT76 service running.
+  The GUI reads beacon observations directly over the service’s local socket. An idle MT7612U
+  sweeps its available channels passively. An associated adapter continues serving its connection
+  and reports the beacons it hears. The view shows signal, advertised channel, last seen, and
+  when a beacon was last heard on each receive frequency. **Stop Live** ends polling and preserves
+  the readings. An idle sweep already in progress finishes its pass. Older versions of MT76
+  display their station scan cache with observation ages until the service is updated.
+  Live requires neither `uwifi` nor `tshark`. **Scan networks** uses the separate one-shot backend.
 - **Batches run in sequence, visibly.** "Harvest every network" queues one passive listen per access
   point. **"Deauth my networks" only queues access points you have marked as yours**, and only those
   with an observed station — with no address the frame would have to be broadcast, which drops every
