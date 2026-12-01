@@ -45,7 +45,7 @@ mod interface;
 #[cfg(target_os = "macos")]
 mod local_usb;
 #[cfg(target_os = "macos")]
-mod live_survey;
+use wifi_audit::live_survey;
 
 // ---------------------------------------------------------------- command building
 

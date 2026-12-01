@@ -1,49 +1,53 @@
 //! In-process, receive-only MT7612U survey. The worker owns the interface until Stop.
+use crate::survey::is_untrusted_ch;
 use std::collections::BTreeMap;
-use std::ffi::{CStr, c_char, c_int, c_void};
+use std::ffi::{c_char, c_int, c_void, CStr};
 use std::ptr::NonNull;
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
-use wifi_audit::survey::is_untrusted_ch;
 
 const MAX_APS: usize = 512;
 
 #[derive(Clone)]
-pub(super) struct Network {
+pub struct Network {
     pub name: String,
     pub channel: Option<u16>,
     pub signal: Option<i32>,
+    /// Associated stations reported in the most recent beacon's BSS Load element.
+    pub associated_stations: Option<u16>,
     pub seen: Instant,
 }
 
 #[derive(Default, Clone)]
-pub(super) struct Observations {
+pub struct Observations {
     pub status: &'static str,
     pub networks: BTreeMap<String, Network>,
     /// Receive frequencies of valid beacons. A silent dwell leaves no evidence here.
     pub frequencies: BTreeMap<u16, Instant>,
 }
 
-pub(super) struct Session {
+pub struct Session {
     data: Arc<Mutex<Observations>>,
     cancel: mpsc::Sender<()>,
     worker: Option<JoinHandle<Result<(), String>>>,
+    pub duration: Option<Duration>,
     pub stopping: bool,
     pub error: Option<String>,
     pub ended: Option<Instant>,
 }
 
 impl Session {
-    pub fn start() -> Self {
+    pub fn start(duration: Option<Duration>) -> Self {
         let data = Arc::new(Mutex::new(Observations::default()));
         let observations = Arc::clone(&data);
         let (cancel, stop) = mpsc::channel();
-        let worker = thread::spawn(move || run(&observations, &stop));
+        let worker = thread::spawn(move || run(&observations, &stop, duration));
         Self {
             data,
             cancel,
             worker: Some(worker),
+            duration,
             stopping: false,
             error: None,
             ended: None,
@@ -118,6 +122,7 @@ impl Observations {
         }
         let mut ies = &frame[36..];
         let (mut ssid, mut ds, mut ht) = (None, None, None);
+        let mut associated_stations = None;
         while !ies.is_empty() {
             if ies.len() < 2 {
                 return;
@@ -130,6 +135,9 @@ impl Observations {
                 (0, _) if n <= 32 && ssid.is_none() => ssid = Some(value),
                 (0, _) => return,
                 (3, [ch]) => ds = Some(*ch),
+                (11, [low, high, _, _, _]) => {
+                    associated_stations = Some(u16::from_le_bytes([*low, *high]))
+                }
                 (61, [ch, ..]) => ht = Some(*ch),
                 _ => {}
             }
@@ -155,6 +163,7 @@ impl Observations {
                 name,
                 channel: ds.or(ht).filter(|ch| *ch > 0).map(u16::from),
                 signal: Some(signal),
+                associated_stations,
                 seen: now,
             },
         );
@@ -188,13 +197,13 @@ fn message(buf: &[c_char; 512]) -> String {
 }
 
 #[derive(Clone, Debug)]
-pub(super) enum UsbStatus {
+pub enum UsbStatus {
     Available,
     Busy(String),
     Unavailable(String),
 }
 
-pub(super) fn usb_status() -> UsbStatus {
+pub fn usb_status() -> UsbStatus {
     let mut error = [0; 512];
     match unsafe { survey_usb_status(error.as_mut_ptr(), error.len()) } {
         0 => UsbStatus::Available,
@@ -218,7 +227,23 @@ unsafe extern "C" fn receive(
     }
 }
 
-fn run(data: &Mutex<Observations>, stop: &mpsc::Receiver<()>) -> Result<(), String> {
+/// Take one bounded snapshot. Begin timing after the adapter opens and release it before returning.
+pub fn snapshot_for(duration: Duration) -> Result<Observations, String> {
+    let (_cancel, stop) = mpsc::channel();
+    let data = Mutex::new(Observations::default());
+    run(&data, &stop, Some(duration))?;
+    Ok(data.into_inner().unwrap())
+}
+
+fn run(
+    data: &Mutex<Observations>,
+    stop: &mpsc::Receiver<()>,
+    duration: Option<Duration>,
+) -> Result<(), String> {
+    static RADIO: Mutex<()> = Mutex::new(());
+    let _lease = RADIO
+        .try_lock()
+        .map_err(|_| "A USB survey is already running in this app.")?;
     let mut error = [0; 512];
     let handle = unsafe {
         survey_open(
@@ -236,12 +261,29 @@ fn run(data: &Mutex<Observations>, stop: &mpsc::Receiver<()>) -> Result<(), Stri
         }
     })?);
     data.lock().unwrap().status = "Listening with the built-in MT7612U driver.";
-    while matches!(stop.try_recv(), Err(mpsc::TryRecvError::Empty)) {
-        if unsafe { survey_next_channel(radio.0.as_ptr(), error.as_mut_ptr(), error.len()) } != 0 {
-            return Err(message(&error));
+    listen(stop, duration, || {
+        if unsafe { survey_next_channel(radio.0.as_ptr(), error.as_mut_ptr(), error.len()) } == 0 {
+            Ok(())
+        } else {
+            Err(message(&error))
         }
+    })
+}
+
+fn listen(
+    stop: &mpsc::Receiver<()>,
+    duration: Option<Duration>,
+    mut next_channel: impl FnMut() -> Result<(), String>,
+) -> Result<(), String> {
+    let started = Instant::now();
+    while duration.is_none_or(|d| started.elapsed() < d)
+        && matches!(stop.try_recv(), Err(mpsc::TryRecvError::Empty))
+    {
+        next_channel()?;
+        let dwell = Duration::from_millis(250);
+        let wait = duration.map_or(dwell, |d| dwell.min(d.saturating_sub(started.elapsed())));
         if !matches!(
-            stop.recv_timeout(Duration::from_millis(250)),
+            stop.recv_timeout(wait),
             Err(mpsc::RecvTimeoutError::Timeout)
         ) {
             break;
@@ -274,6 +316,43 @@ mod tests {
         assert_eq!(data.frequencies.len(), 2);
     }
     #[test]
+    fn distinguishes_reported_zero_from_an_absent_or_invalid_load_element() {
+        let mut data = Observations::default();
+        for (load, count) in [
+            (&[11, 5, 0x34, 0x12, 0, 0, 0][..], Some(0x1234)),
+            (&[11, 5, 0, 0, 0, 0, 0][..], Some(0)),
+            (&[11, 2, 1, 0][..], None),
+            (&[][..], None),
+        ] {
+            let ies = [b"\x00\x00".as_slice(), load].concat();
+            data.beacon(&frame(&ies), 2412, -40, Instant::now());
+            assert_eq!(
+                data.networks["02:00:00:00:00:00"].associated_stations,
+                count
+            );
+        }
+    }
+
+    #[test]
+    fn snapshot_expires_and_live_stop_wakes_the_dwell() {
+        let (cancel, stop) = mpsc::channel();
+        let mut tuned = 0;
+        listen(&stop, Some(Duration::from_millis(15)), || {
+            tuned += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(tuned, 1);
+        listen(&stop, None, || {
+            tuned += 1;
+            cancel.send(()).unwrap();
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(tuned, 2);
+    }
+
+    #[test]
     fn ignores_malformed_elements_control_names_and_non_beacons() {
         let mut data = Observations::default();
         let mut probe = frame(b"\x00\x00");
@@ -287,7 +366,7 @@ mod tests {
     #[ignore = "physical MT7612U survey with bounded listening time"]
     fn check_physical_survey() {
         let before = usb_status();
-        let mut session = Session::start();
+        let mut session = Session::start(None);
         let started = Instant::now();
         while session.running() && started.elapsed() < Duration::from_secs(8) {
             session.poll();

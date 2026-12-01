@@ -62,6 +62,8 @@ pub use wifi_audit::paths::{
     check_lexical_ancestry, check_outdir, check_private_ancestry, default_out, ensure_out, uid,
 };
 
+#[cfg(target_os = "macos")]
+mod survey_cli;
 mod native;
 
 // ----------------------------------------------------------------- model
@@ -819,6 +821,7 @@ fn parse_args() -> Result<Cfg, String> {
 const HELP: &str = "\
 wifi-audit - recon, feasibility verdict, then a menu of what actually applies
 
+  wifi-audit survey [--seconds N] [--json]  # macOS, built-in passive USB survey
   sudo wifi-audit --ssid LAB_WIFI_ROUTER_2.4
   sudo wifi-audit --bssid 02:00:5E:10:00:A1 --chan 1 --seconds 40
   wifi-audit --parse-csv survey-01.csv --ssid LAB_WIFI_ROUTER_2.4   # offline, no radio
@@ -1139,6 +1142,13 @@ fn action_twin(cfg: &Cfg, mon: &str, ap_essid: &str) {
 // how the last few bugs got introduced, so it is allowed rather than "fixed".
 #[allow(unused_assignments)]
 fn main() {
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("survey")) {
+        #[cfg(target_os = "macos")]
+        std::process::exit(survey_cli::command(env::args().skip(2)));
+        #[cfg(not(target_os = "macos"))]
+        { eprintln!("The embedded USB survey requires macOS."); std::process::exit(2); }
+    }
+
     let cfg = match parse_args() {
         Ok(c) => c,
         Err(e) => { eprintln!("{e}\n(for usage: wifi-audit --help)"); std::process::exit(2); }

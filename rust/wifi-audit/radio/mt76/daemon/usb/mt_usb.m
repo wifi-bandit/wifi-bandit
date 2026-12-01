@@ -184,7 +184,7 @@ static bool owner_message(io_service_t service, char *message, size_t size)
 	int pid = 0;
 	if (sscanf(who, "pid %d,", &pid) == 1 && pid == getpid())
 		return false;
-	snprintf(message, size, "USB adapter in use by %s. Release it there, then retry Live.",
+	snprintf(message, size, "USB adapter in use by %s. Release it there, then retry the survey.",
 		 *who ? who : "another process");
 	return true;
 }
@@ -226,9 +226,12 @@ static IOUSBHostInterface *claim(io_service_t intf, dispatch_queue_t queue,
 		options:IOUSBHostObjectInitOptionsNone queue:queue error:&error interestHandler:handler];
 	if (!iface && !owner_message(intf, err, size)) {
 		if (errno_from_ioreturn((IOReturn)error.code) == -EBUSY)
-			snprintf(err, size, "USB adapter in use by another process. Release it, then retry Live.");
+			snprintf(err, size, "USB adapter in use by another process. Release it, then retry the survey.");
 		else
-			snprintf(err, size, "Cannot open the USB interface: %s", error.localizedDescription.UTF8String);
+			snprintf(err, size, "Cannot open the USB interface: %s (%s %#x). %s",
+				 error.localizedDescription.UTF8String ?: "USB error",
+				 error.domain.UTF8String ?: "IOKit", (unsigned int)error.code,
+				 error.localizedFailureReason.UTF8String ?: "");
 	}
 	return iface;
 }

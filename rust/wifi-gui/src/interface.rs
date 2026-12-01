@@ -73,7 +73,7 @@ impl eframe::App for App {
                 let message = session
                     .error
                     .clone()
-                    .unwrap_or_else(|| "Live survey stopped".into());
+                    .unwrap_or_else(|| if session.duration.is_some() && !session.stopping { "Scan complete".into() } else { "Survey stopped".into() });
                 self.record_event(&message);
                 self.push(message);
             }
@@ -130,7 +130,7 @@ impl eframe::App for App {
                     ui.separator();
                     ui.label(
                         RichText::new(if self.live_radio_busy() {
-                            "Live survey"
+                            "Survey running"
                         } else if self.busy {
                             "Radio busy"
                         } else {
@@ -269,7 +269,11 @@ impl App {
                     }
                     ui.label(
                         RichText::new(if self.live_radio_busy() {
-                            "Continuous passive survey".into()
+                            #[cfg(target_os = "macos")]
+                            let timed = self.live_survey.as_ref().and_then(|s| s.duration);
+                            #[cfg(not(target_os = "macos"))]
+                            let timed: Option<std::time::Duration> = None;
+                            timed.map_or_else(|| "Continuous passive survey".into(), |d| format!("Scanning for {} s", d.as_secs()))
                         } else {
                             format!("Scan duration  ·  {} s", self.seconds)
                         })
@@ -282,6 +286,8 @@ impl App {
                         && !self.live_radio_busy()
                         && (self.native || !self.guest.trim().is_empty());
                     #[cfg(target_os = "macos")]
+                    let enabled = enabled && (!self.native || self.usb_check.busy_message().is_none());
+                    #[cfg(target_os = "macos")]
                     if self.native {
                         let running = self.live_radio_busy();
                         let stopping = self
@@ -291,7 +297,7 @@ impl App {
                         let label = if stopping {
                             "Stopping…"
                         } else if running {
-                            "Stop Live"
+                            "Stop survey"
                         } else {
                             "Live"
                         };
@@ -308,7 +314,7 @@ impl App {
                             } else {
                                 self.live = false;
                                 self.live_survey =
-                                    Some(super::live_survey::Session::start());
+                                    Some(super::live_survey::Session::start(None));
                                 self.record_event("Live survey started");
                                 ui.ctx().request_repaint();
                             }
@@ -327,6 +333,18 @@ impl App {
                             self.push("live survey stopped");
                         }
                     }
+                    #[cfg(target_os = "macos")]
+                    if self.native {
+                        ui.add_enabled_ui(enabled, |ui| {
+                            ui.menu_button("⋯", |ui| {
+                                if ui.button("Detailed scan with client observations").clicked() {
+                                    ui.close_menu();
+                                    self.live_survey = None;
+                                    self.start(Action::Scan);
+                                }
+                            }).response.on_hover_text("More scan options");
+                        });
+                    }
                     ui.scope(|ui| {
                         let widgets = &mut ui.visuals_mut().widgets;
                         widgets.inactive.weak_bg_fill = BUTTON_BLUE;
@@ -343,8 +361,12 @@ impl App {
                             .clicked()
                         {
                             #[cfg(target_os = "macos")]
-                            {
-                                self.live_survey = None;
+                            if self.native {
+                                let duration = std::time::Duration::from_secs(self.seconds.max(1) as u64);
+                                self.live = false;
+                                self.live_survey = Some(super::live_survey::Session::start(Some(duration)));
+                                self.record_event("Network scan started");
+                                return;
                             }
                             self.start(Action::Scan);
                         }
@@ -1060,7 +1082,9 @@ fn live_results(ui: &mut Ui, session: &super::live_survey::Session) -> bool {
     let now = session.ended.unwrap_or_else(std::time::Instant::now);
     let mut dismiss = false;
     ui.horizontal(|ui| {
-        ui.heading(if session.running() {
+        ui.heading(if session.duration.is_some() {
+            "Network scan"
+        } else if session.running() {
             "Live access points"
         } else {
             "Last live survey"
@@ -1083,7 +1107,7 @@ fn live_results(ui: &mut Ui, session: &super::live_survey::Session) -> bool {
         });
         return dismiss;
     }
-    let name_width = (ui.available_width() - 230.0).clamp(120.0, 360.0);
+    let name_width = (ui.available_width() - 360.0).clamp(115.0, 360.0);
     egui::Grid::new("live_beacons")
         .striped(true)
         .spacing([16.0, 8.0])
@@ -1092,6 +1116,7 @@ fn live_results(ui: &mut Ui, session: &super::live_survey::Session) -> bool {
                 "Access point",
                 "Channel",
                 "Signal",
+                "AP-reported clients",
                 if session.running() {
                     "Last seen"
                 } else {
@@ -1123,6 +1148,7 @@ fn live_results(ui: &mut Ui, session: &super::live_survey::Session) -> bool {
                     ap.signal
                         .map_or_else(|| "—".into(), |dbm| format!("{dbm} dBm")),
                 );
+                ui.label(ap.associated_stations.map_or_else(|| "—".into(), |n| n.to_string()));
                 ui.label(format!(
                     "{} s ago",
                     now.saturating_duration_since(ap.seen).as_secs()

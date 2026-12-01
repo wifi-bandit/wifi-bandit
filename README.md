@@ -88,8 +88,11 @@ Not created yet. Build it through UTM's **New VM wizard**, not a hand-written bu
   and displays the observed signal, advertised channel and last-seen time. **Stop Live**
   releases the interface and keeps the readings on screen. When another process owns the
   device, a banner identifies the owner reported by macOS and clears after release.
-  The built-in survey requires no daemon or command-line tools. **Scan networks** uses
-  the separate one-shot backend.
+  **Scan networks** uses the same embedded driver for the duration selected in Settings.
+  From the CLI, run `wifi-audit survey --seconds 35` or add `--json`. Both surfaces show
+  the associated-station count advertised in the AP’s BSS Load element when present.
+  A missing count means the AP did not supply it. For individual client observations,
+  **⋯ → Detailed scan with client observations** uses the existing command-line tools.
 - **Batches run in sequence, visibly.** "Harvest every network" queues one passive listen per access
   point. **"Deauth my networks" only queues access points you have marked as yours**, and only those
   with an observed station — with no address the frame would have to be broadcast, which drops every

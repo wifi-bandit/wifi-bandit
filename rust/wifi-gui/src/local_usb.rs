@@ -111,9 +111,9 @@ impl Check {
         ui.collapsing("Driver and firmware notices", |ui| {
             ui.hyperlink_to("MT76 macOS driver source", "https://github.com/mt76-osx/mt76-osx/tree/b302363b20700c29d6b17e5b157d65431ba0fdd5");
             for (name, terms) in [
-                ("MT76 macOS driver", include_str!("../radio/mt76/LICENSE")),
-                ("mt76 sources", include_str!("../radio/mt76/LICENSES/mt76.LICENSE")),
-                ("MediaTek firmware", include_str!("../radio/mt76/LICENSES/LICENCE.ralink_a_mediatek_company_firmware")),
+                ("MT76 macOS driver", include_str!("../../wifi-audit/radio/mt76/LICENSE")),
+                ("mt76 sources", include_str!("../../wifi-audit/radio/mt76/LICENSES/mt76.LICENSE")),
+                ("MediaTek firmware", include_str!("../../wifi-audit/radio/mt76/LICENSES/LICENCE.ralink_a_mediatek_company_firmware")),
             ] {
                 ui.collapsing(name, |ui| { ui.label(terms); });
             }
