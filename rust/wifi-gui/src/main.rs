@@ -73,16 +73,9 @@ fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
-/// Live uses the MT76 service. The one-shot backend uses the standalone driver.
+/// The local passive survey is compiled into the macOS binary.
 fn native_available() -> bool {
-    #[cfg(target_os = "macos")]
-    {
-        live_survey::available() || local_usb::uwifi_path().is_some()
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        false
-    }
+    cfg!(target_os = "macos")
 }
 
 /// wifi-audit on THIS machine. The GUI is built beside it in the repo, but a Finder launch has no

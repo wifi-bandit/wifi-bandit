@@ -102,6 +102,16 @@ impl eframe::App for App {
             });
         }
 
+        #[cfg(target_os = "macos")]
+        if self.native {
+            self.usb_check.refresh(ctx);
+            if let Some(message) = self.usb_check.busy_message() {
+                egui::TopBottomPanel::top("usb_owner").show(ctx, |ui| {
+                    ui.colored_label(ui.visuals().warn_fg_color, message);
+                });
+            }
+        }
+
         egui::TopBottomPanel::bottom("status")
             .frame(
                 Frame::new()
@@ -287,10 +297,10 @@ impl App {
                         };
                         if ui
                             .add_enabled(
-                                !self.busy && !stopping,
+                                !self.busy && !stopping && (running || self.usb_check.busy_message().is_none()),
                                 Button::new(label).selected(running),
                             )
-                            .on_hover_text("Read Wi-Fi observations from the MT76 service on this Mac.")
+                            .on_hover_text("Listen for beacons using the built-in MT7612U driver.")
                             .clicked()
                         {
                             if running {
@@ -923,8 +933,8 @@ impl App {
                     ui.add_space(6.0);
                     ui.label(
                         RichText::new(
-                            "Native mode runs the wifi-audit binary on this Mac. If a job reports \
-                             \u{201c}Access denied\u{201d}, another driver owns the card \u{2013} see Local USB diagnostics below.",
+                            "Live opens the USB adapter directly. Other native jobs use wifi-audit. \
+                             USB ownership appears above when another process has the adapter.",
                         )
                         .color(p.secondary)
                         .size(13.0),
