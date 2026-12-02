@@ -86,7 +86,7 @@ for f in mediatek/mt7662u.bin mediatek/mt7662u_rom_patch.bin atheros/htc_9271.fw
 echo
 if [ "$fail" -eq 0 ]; then
   echo "READY. Attach the card in UTM (see guest/README.md), then:"
-  echo "  cd ~/wifi-audit && cargo build --release --offline"
+  echo "  cd ~/wifi-audit/rust/wifi-audit && cargo build --release --offline"
   echo "  sudo ./target/release/wifi-audit            # scan -> pick -> deauth -> capture -> crack"
 else
   echo "NOT ready - fix the MISS lines above." >&2
