@@ -86,7 +86,7 @@ What the GUI does that the CLI does not:
 ## Verify
 
 ```sh
-cd rust/wifi-audit && cargo test --offline    # 83 pass, 11 ignored (need recorded pcaps)
+cd rust/wifi-audit && cargo test --offline    # 89 pass, 12 ignored (need recorded pcaps)
 cd rust/wifi-gui    && cargo test --offline    # 25 pass
 bash bin/test-save-out.sh                      # 17 assertions on the root capture-path gate
 ```

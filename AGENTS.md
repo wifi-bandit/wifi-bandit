@@ -7,13 +7,13 @@ Wi-Fi audit tool for networks you own: a Rust CLI (`wifi-audit`), a macOS panel
 
 | What | Command | Baseline |
 |---|---|---|
-| CLI + lib | `cd rust/wifi-audit && cargo test --offline` | 83 pass, 11 ignored |
+| CLI + lib | `cd rust/wifi-audit && cargo test --offline` | 89 pass, 12 ignored |
 | Panel | `cd rust/wifi-gui && cargo test --offline` | 25 pass |
 | Root capture gate | `bash bin/test-save-out.sh` (from repo root, on the host) | 17 assertions |
 
 - **Never `cargo test` as root.** The ancestry/ownership tests create scratch under `$HOME`
   and deliberately refuse a root-uid-vs-owner mismatch. That refusal is a test, not a bug.
-- The 11 ignored CLI tests replay pcaps recorded from the MT7612U (2026-11-29/30) under
+- The 12 ignored CLI tests replay pcaps recorded from the MT7612U (2026-11-29/30) under
   `/tmp/uwifi-cap/`, which is not in the repo. All 11 do pass when those files are present
   (`cargo test --offline -- --ignored`). One ignored test (`check_physical_survey`) opens
   the real card and needs no pcap. Losing `/tmp` silently downgrades coverage — if you
