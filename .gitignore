@@ -28,3 +28,4 @@ wordlists/*
 *password*
 *.kdbx
 .env
+iso/
