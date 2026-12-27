@@ -52,7 +52,7 @@ function showView(view) {
   }
   document.querySelector('#panel').hidden = !panel;
   document.querySelector('#cli').hidden = panel;
-  document.querySelector('#filename').textContent = panel ? 'Wi-Fi Audit' : 'survey.json';
+  document.querySelector('#filename').textContent = panel ? 'WiFiBandit' : 'survey.json';
   document.querySelector('#format').textContent = panel ? 'Simplified panel view' : 'Selected JSON fields';
   caption.innerHTML = panel
     ? 'The panel groups both radios under <code>Rooftop</code>. Each keeps its own channel and signal reading.'

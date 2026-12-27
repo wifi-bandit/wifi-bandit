@@ -3,11 +3,11 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Wi-Fi Audit | Rust CLI and native macOS panel</title>
-  <meta name="description" content="Explore Wi-Fi Audit, a Rust CLI and native macOS panel for inspecting your own WPA2 and WPA3 networks. Compare the interfaces, JSON output and hardware requirements.">
+  <title>WiFiBandit | Wi-Fi auditing for macOS and Linux</title>
+  <meta name="description" content="Explore WiFiBandit, a Rust CLI and native macOS panel for inspecting your own WPA2 and WPA3 networks. Compare the interfaces, JSON output and hardware requirements.">
   <meta name="theme-color" content="#05082a">
-  <meta property="og:title" content="Wi-Fi Audit">
-  <meta property="og:description" content="Wi-Fi auditing, built in Rust. Explore the CLI, macOS panel and survey data model.">
+  <meta property="og:title" content="WiFiBandit">
+  <meta property="og:description" content="Built in Rust. Powered by mild paranoia. Audit your own Wi-Fi with a native macOS panel or the Rust CLI.">
   <link rel="icon" href="assets/mark.svg" type="image/svg+xml">
   <link rel="preload" href="assets/bricolage-grotesque.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="stylesheet" href="style.css">
@@ -16,7 +16,7 @@
 <body>
   <a class="skip" href="#overview">Skip to overview</a>
   <header class="wrap bar">
-    <a class="brand" href="./"><img src="assets/mark.svg" width="36" height="36" alt="">Wi-Fi Audit</a>
+    <a class="brand" href="./"><img src="assets/mark.svg" width="36" height="36" alt="">WiFiBandit</a>
     <button class="menu" type="button" aria-expanded="false" aria-controls="navigation" aria-label="Toggle navigation">
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h18M3 12h18M3 18h18"/></svg>
     </button>
@@ -36,8 +36,9 @@
     <section class="hero" id="overview">
       <img class="scene" src="assets/night-watch.webp" fetchpriority="high" alt="Bandit, a raccoon in orange headphones, keeping watch over his own Wi-Fi from a moonlit rooftop.">
       <div class="wrap">
-        <h1>Wi-Fi auditing,<br><em>built in Rust.</em></h1>
-        <p>Inspect your own WPA2 and WPA3 networks with a native macOS panel or a command-line tool for macOS and Linux.</p>
+        <h1>WiFi<em>Bandit</em></h1>
+        <p class="tagline">Built in Rust. <span>Powered by mild paranoia.</span></p>
+        <p>Audit your own WPA2 and WPA3 networks with a native macOS panel or a command-line tool for macOS and Linux.</p>
         <div class="actions">
           <a class="button primary" href="#architecture">
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m4 5 7 7-7 7m9-1h7"/></svg>
@@ -89,7 +90,7 @@
       <p>The panel runs on macOS 14 or later with an MT7612U USB adapter. The adapter supports 2.4&nbsp;GHz and 5&nbsp;GHz only.</p>
       <table id="comparison" aria-label="Three ways to use an MT7612U adapter on a Mac">
         <thead>
-          <tr><td></td><th scope="col">Wi-Fi Audit</th><th scope="col">Kali in a VM</th><th scope="col">Kali live USB</th></tr>
+          <tr><td></td><th scope="col">WiFiBandit</th><th scope="col">Kali in a VM</th><th scope="col">Kali live USB</th></tr>
         </thead>
         <tbody>
           <tr><th scope="row">Driver</th><td>Bundled mt76x2u driver and firmware</td><td>Linux kernel driver in the guest</td><td>Linux kernel driver on the live system</td></tr>
@@ -105,7 +106,7 @@
       <h2>FAQ</h2>
       <div>
         <details><summary>Where can I get the app?</summary>
-          <p>Wi-Fi Audit is in development. The source repository is still private, and there’s no public download yet. You can explore the data format in the <a href="docs.html">developer docs</a>.</p>
+          <p>WiFiBandit is in development. The source repository is still private, and there’s no public download yet. You can explore the data format in the <a href="docs.html">developer docs</a>.</p>
         </details>
         <details><summary>Does this website scan my network?</summary>
           <p>No. Both previews use the same fictional survey. The website runs entirely in your browser and doesn’t ask for network access or credentials.</p>
@@ -123,7 +124,7 @@
     </section>
   </main>
   <footer class="wrap">
-    <a class="brand" href="#overview"><img src="assets/mark.svg" width="30" height="30" alt="">Wi-Fi Audit</a>
+    <a class="brand" href="#overview"><img src="assets/mark.svg" width="30" height="30" alt="">WiFiBandit</a>
     <span>Mind your own Wi-Fi.</span>
     <a href="docs.html">Developer docs ↗</a>
   </footer>
