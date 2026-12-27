@@ -1,4 +1,6 @@
-# Wi-Fi Audit
+# WiFiBandit
+
+[wifi-bandit.github.io](https://wifi-bandit.github.io/) · [Developer docs](https://wifi-bandit.github.io/docs.html)
 
 A WPA2/WPA3 audit tool for **your own** wireless networks, on macOS or in a Kali VM.
 It surveys the air, tells you which attacks actually apply to a given access point, and
