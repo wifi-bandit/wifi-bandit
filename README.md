@@ -117,7 +117,11 @@ PMKIDs and EAPOL frames, wordlists and ISOs are downloaded, not authored.
 
 ## Licensing
 
-See the [licensing overview](LICENSE.md) for the status of the original code.
+Original WiFiBandit code is licensed under the [GNU General Public License](LICENSE),
+version 3 or any later version at your option (`GPL-3.0-or-later`).
+
+Files with their own license notices retain those terms.
+
 The [third-party notices](THIRD-PARTY.md) identify the separate terms for the
 driver, compatibility layer and firmware. For ordinary Wi-Fi connectivity on
 Apple silicon, see [mt76x2u-osx](https://mt76x2u-osx.github.io/).
