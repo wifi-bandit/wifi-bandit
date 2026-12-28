@@ -9,10 +9,14 @@
 #   WiFiBandit-latest.dmg     the same, for a stable download URL
 #   SHA256SUMS
 #
-#   rust/wifi-gui/package.sh                 build, sign, notarize, pack
-#   rust/wifi-gui/package.sh --no-build      pack what target/release/ holds
+#   rust/wifi-gui/package.sh                 build both architectures, sign, notarize, pack
+#   rust/wifi-gui/package.sh --arch arm64    Apple silicon only
+#   rust/wifi-gui/package.sh --arch x86_64   Intel only
+#   rust/wifi-gui/package.sh --no-build      pack what target/<triple>/release/ holds
 #   rust/wifi-gui/package.sh --no-notarize   sign, skip notarization, still pack
 #   rust/wifi-gui/package.sh --no-dmg         stop after the signed app
+#
+# The default is a universal app: both slices in one binary, one signature.
 #
 # Signing: with MACOS_SIGNING_IDENTITY set (a "Developer ID Application"
 # identity in the keychain), the CLI and the app are signed with the hardened
@@ -39,14 +43,27 @@ KEYCHAIN_ARGS=()
 BUILD=1
 NOTARIZE=1
 DMG_OUT=1
-for arg in "$@"; do
-	case "$arg" in
-	--no-build) BUILD=0 ;;
-	--no-notarize) NOTARIZE=0 ;;
-	--no-dmg) DMG_OUT=0 ;;
-	*) echo "unknown argument: $arg" >&2; exit 2 ;;
+ARCH=universal
+while [ "$#" -gt 0 ]; do
+	case "$1" in
+	--no-build) BUILD=0; shift ;;
+	--no-notarize) NOTARIZE=0; shift ;;
+	--no-dmg) DMG_OUT=0; shift ;;
+	--arch)
+		[ "$#" -ge 2 ] || { echo "--arch needs a value" >&2; exit 2; }
+		ARCH="$2"; shift 2 ;;
+	*) echo "unknown argument: $1" >&2; exit 2 ;;
 	esac
 done
+TARGETS=()
+case "$ARCH" in
+arm64|aarch64) TARGETS=(aarch64-apple-darwin) ;;
+intel|x86_64) TARGETS=(x86_64-apple-darwin) ;;
+universal) TARGETS=(aarch64-apple-darwin x86_64-apple-darwin) ;;
+*) echo "unknown architecture: $ARCH (use arm64, x86_64 or universal)" >&2; exit 2 ;;
+esac
+# Keep the C driver, the Rust std and Info.plist on the same deployment floor.
+export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-14.0}"
 
 say() { printf '\n\033[1m== %s\033[0m\n' "$*"; }
 NOTARY_ARGS=()
@@ -92,13 +109,30 @@ sign() {
 	fi
 }
 
+audit_path() { printf '%s' "$ROOT/../wifi-audit/target/$1/release/wifi-audit"; }
+gui_path() { printf '%s' "$ROOT/target/$1/release/wifi-gui"; }
+stage_bin() { # destination, path function
+	if [ "${#TARGETS[@]}" -gt 1 ]; then
+		local slices=()
+		local t
+		for t in "${TARGETS[@]}"; do slices+=("$("$2" "$t")"); done
+		lipo -create "${slices[@]}" -output "$1"
+	else
+		install -m 755 "$("$2" "${TARGETS[0]}")" "$1"
+	fi
+}
+
 if [ "$BUILD" = 1 ]; then
-	say "Build"
-	(cd "$ROOT/../wifi-audit" && cargo build --release)
-	(cd "$ROOT" && cargo build --release)
+	say "Build (${TARGETS[*]})"
+	for target in "${TARGETS[@]}"; do
+		(cd "$ROOT/../wifi-audit" && cargo build --release --target "$target")
+		(cd "$ROOT" && cargo build --release --target "$target")
+	done
 fi
-for f in "$ROOT/target/release/wifi-gui" "$ROOT/../wifi-audit/target/release/wifi-audit"; do
-	[ -x "$f" ] || { echo "missing $f: build first" >&2; exit 1; }
+for target in "${TARGETS[@]}"; do
+	for f in "$(gui_path "$target")" "$(audit_path "$target")"; do
+		[ -x "$f" ] || { echo "missing $f: build first" >&2; exit 1; }
+	done
 done
 
 say "Stage WiFiBandit.app $VERSION"
@@ -106,8 +140,9 @@ rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources/Licenses"
 # The panel looks for wifi-audit beside its own executable first, so the CLI
 # travels inside the bundle. It is the same parser the panel reads.
-install -m 755 "$ROOT/target/release/wifi-gui" "$APP/Contents/MacOS/WiFiBandit"
-install -m 755 "$ROOT/../wifi-audit/target/release/wifi-audit" "$APP/Contents/MacOS/wifi-audit"
+stage_bin "$APP/Contents/MacOS/WiFiBandit" gui_path
+stage_bin "$APP/Contents/MacOS/wifi-audit" audit_path
+lipo -info "$APP/Contents/MacOS/WiFiBandit"
 install -m 644 "$ROOT/packaging/Info.plist" "$APP/Contents/Info.plist"
 plutil -replace CFBundleShortVersionString -string "$VERSION" "$APP/Contents/Info.plist"
 plutil -replace CFBundleVersion -string "$VERSION" "$APP/Contents/Info.plist"

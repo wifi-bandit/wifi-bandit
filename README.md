@@ -2,10 +2,10 @@
 
 [wifi-bandit.github.io](https://wifi-bandit.github.io/) · [Developer docs](https://wifi-bandit.github.io/docs.html) · [Download for macOS](https://github.com/wifi-bandit/wifi-bandit/releases/latest/download/WiFiBandit-latest.dmg)
 
-The macOS panel is distributed as a Developer ID-signed, notarized disk image for
-Apple silicon (macOS 14 or later). Builds for the CLI and the panel live in
-[Releases](https://github.com/wifi-bandit/wifi-bandit/releases); the complete
-source is this repository.
+The macOS panel is distributed as a Developer ID-signed, notarized universal disk
+image for Apple silicon and Intel (macOS 14 or later). Builds for the CLI and the
+panel live in [Releases](https://github.com/wifi-bandit/wifi-bandit/releases); the
+complete source is this repository.
 
 A WPA2/WPA3 audit tool for **your own** wireless networks, on macOS or in a Kali VM.
 It surveys the air, tells you which attacks actually apply to a given access point, and
