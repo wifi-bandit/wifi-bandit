@@ -3,6 +3,9 @@
 # macOS Finder metadata
 .DS_Store
 
+# Signed release artifacts (see rust/wifi-gui/package.sh)
+/dist/
+
 # Local copy of the independently published wifi-bandit.github.io repository.
 /website/
 
