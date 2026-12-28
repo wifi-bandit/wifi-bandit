@@ -32,9 +32,10 @@ cd rust/wifi-audit && cargo build --release      # CLI, macOS + Linux
 cd rust/wifi-gui    && cargo run --release       # macOS panel
 ```
 
-`wifi-audit` has one dependency, `libc`, and builds `--offline`; it is built inside a
-minimal Kali guest as well (see `rust/guest/provision-attack-box.sh`). `wifi-gui` is
-edition 2024 and depends on `wifi-audit` by path.
+`wifi-audit` uses `libc` on all targets, `serde_json` on macOS and `cc` at build
+time. `wifi-gui` uses Rust edition 2024 and depends on `wifi-audit` by path.
+Each binary has its own `Cargo.lock`. Offline builds require a local cache of
+the locked dependencies.
 
 ## Use
 
@@ -88,14 +89,17 @@ What the GUI does that the CLI does not:
 ## Verify
 
 ```sh
-cd rust/wifi-audit && cargo test --offline    # 89 pass, 12 ignored (need recorded pcaps)
+cd rust/wifi-audit && cargo test --offline    # 89 pass, 12 ignored (11 recordings, 1 adapter)
 cd rust/wifi-gui    && cargo test --offline    # 25 pass
 bash bin/test-save-out.sh                      # 17 assertions on the root capture-path gate
 ```
 
-Do **not** run `cargo test` as root: the ancestry tests build scratch under `$HOME` and
-refuse a root-uid-vs-owner mismatch. The ignored tests replay pcaps recorded from real
-hardware — see `rust/wifi-audit/src/native.rs` for which fixture each one wants.
+Do **not** run `cargo test` as root. The ancestry tests create scratch files under
+`$HOME` and refuse a root-uid-vs-owner mismatch. Eleven ignored tests depend on
+private recordings. The remaining ignored test requires the physical adapter.
+The checked-in examples use synthetic network names and addresses. Assertions
+that compare these values with the original recordings will no longer match.
+Keep recordings and any mapping to real identifiers outside the repository.
 
 ## Layout
 
@@ -111,7 +115,9 @@ docs/              capture failure modes, dated engagement notes
 `captures/`, `captures-native/`, `wordlists/` and `iso/` are gitignored: captures contain
 PMKIDs and EAPOL frames, wordlists and ISOs are downloaded, not authored.
 
-## Third-party
+## Licensing
 
-`rust/wifi-audit/radio/mt76` vendors GPLv3 sources and MediaTek firmware under their own
-notices — see [`THIRD-PARTY.md`](THIRD-PARTY.md).
+See the [licensing overview](LICENSE.md) for the status of the original code.
+The [third-party notices](THIRD-PARTY.md) identify the separate terms for the
+driver, compatibility layer and firmware. For ordinary Wi-Fi connectivity on
+Apple silicon, see [mt76x2u-osx](https://mt76x2u-osx.github.io/).

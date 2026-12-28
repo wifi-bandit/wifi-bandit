@@ -1,4 +1,11 @@
 # --- never commit the 3.8 GB media, the captures, or the wordlists ---
+
+# macOS Finder metadata
+.DS_Store
+
+# Local copy of the independently published wifi-bandit.github.io repository.
+/website/
+
 iso/
 *.iso
 *.qcow2
@@ -28,4 +35,3 @@ wordlists/*
 *password*
 *.kdbx
 .env
-iso/

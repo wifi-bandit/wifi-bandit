@@ -1108,7 +1108,7 @@ mod tests {
 
     #[test]
     fn a_mesh_ssid_is_one_network_with_several_access_points() {
-        // This is the real shape of the operator's WLAN: three nodes of LAB_WIFI_2.4 on three
+        // Synthetic mesh example: three nodes of LAB_WIFI_2.4 on three
         // channels, plus a neighbour. Listing four "networks" made the mesh look like four targets.
         let aps = vec![
             ap("02:00:5e:10:00:a3", "LAB_WIFI_2.4", 6, -38, &["aa:aa:aa:aa:aa:aa"]),

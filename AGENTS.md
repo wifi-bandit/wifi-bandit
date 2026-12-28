@@ -13,12 +13,14 @@ Wi-Fi audit tool for networks you own: a Rust CLI (`wifi-audit`), a macOS panel
 
 - **Never `cargo test` as root.** The ancestry/ownership tests create scratch under `$HOME`
   and deliberately refuse a root-uid-vs-owner mismatch. That refusal is a test, not a bug.
-- The 12 ignored CLI tests replay pcaps recorded from the MT7612U (2026-11-29/30) under
-  `/tmp/uwifi-cap/`, which is not in the repo. All 11 do pass when those files are present
-  (`cargo test --offline -- --ignored`). One ignored test (`check_physical_survey`) opens
-  the real card and needs no pcap. Losing `/tmp` silently downgrades coverage — if you
-  touch `native.rs` decoding, say which fixture you used.
-- `wifi-audit` keeps one dependency (`libc`) and must build `--offline`: it is compiled
+- Eleven ignored CLI tests use private MT7612U recordings under `/tmp/uwifi-cap/`.
+  The twelfth (`check_physical_survey`) opens the real card. If you touch `native.rs`
+  decoding, say which fixture you used. Identifier-specific assertions now use
+  synthetic data and will differ from the original recordings.
+  Keep real network names, device addresses and authentication material out of
+  committed examples, tests and commit messages.
+- `wifi-audit` uses `libc`, macOS-only `serde_json` and the build dependency `cc`.
+  It must build `--offline` with cached dependencies because it is compiled
   inside a minimal Kali guest by `rust/guest/provision-attack-box.sh`. Do not add crates to
   it casually. `wifi-gui` is allowed to be heavier (it is macOS-only, edition 2024).
 
