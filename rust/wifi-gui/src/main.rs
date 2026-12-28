@@ -26,6 +26,7 @@
 //! wired. The window must be run on a host with a display; `cargo run` on the Mac.
 
 use eframe::egui;
+use std::collections::HashMap;
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -84,20 +85,113 @@ fn default_audit_local() -> String {
     if let Some(p) = env::var_os("WIFI_AUDIT_BIN") {
         let pb = PathBuf::from(&p);
         if pb.is_file() {
-            return pb.display().to_string();
+            return pb.canonicalize().unwrap_or(pb).display().to_string();
         }
     }
-    let home = env::var("HOME").unwrap_or_default();
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    // Prefer the binary installed next to the panel, then the sibling crate in this repo
+    // (rust/wifi-gui/target/release -> rust/wifi-audit/target/release). The old
+    // cybertoolkit path stays as a fallback so an existing setup keeps working.
+    if let Ok(exe) = env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        candidates.push(dir.join("wifi-audit"));
+        candidates.push(dir.join("../../../wifi-audit/target/release/wifi-audit"));
+        candidates.push(dir.join("../../../wifi-audit/target/debug/wifi-audit"));
+    }
+    let home = PathBuf::from(env::var("HOME").unwrap_or_default());
     for rel in [
+        "devel/wifi-audit/rust/wifi-audit/target/release/wifi-audit",
+        "devel/wifi-audit/rust/wifi-audit/target/debug/wifi-audit",
         "devel/cybertoolkit/lab/wifi-pentest/rust/wifi-audit/target/release/wifi-audit",
         "devel/cybertoolkit/lab/wifi-pentest/rust/wifi-audit/target/debug/wifi-audit",
     ] {
-        let p = PathBuf::from(&home).join(rel);
-        if p.is_file() {
-            return p.display().to_string();
-        }
+        candidates.push(home.join(rel));
+    }
+    if let Some(p) = candidates.into_iter().find(|p| p.is_file()) {
+        return p.canonicalize().unwrap_or(p).display().to_string();
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(p) = local_usb::find_in_path("wifi-audit") {
+        return p.canonicalize().unwrap_or(p).display().to_string();
     }
     "wifi-audit".to_string()
+}
+
+/// The wordlist the panel starts with. A fresh install has no sensible default inside the
+/// app bundle, so probe the repo the panel was built from and the usual macOS/Linux locations.
+/// An empty result is honest: the target page says "No wordlist selected" and the crack button
+/// is disabled until one is chosen.
+fn default_wordlist() -> String {
+    if let Some(p) = env::var_os("WIFI_AUDIT_WORDLIST") {
+        let pb = PathBuf::from(&p);
+        if pb.is_file() {
+            return pb.canonicalize().unwrap_or(pb).display().to_string();
+        }
+    }
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(exe) = env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        // rust/wifi-gui/target/release -> repo root is four levels up.
+        candidates.push(dir.join("../../../../wordlists/rockyou.txt"));
+        candidates.push(dir.join("../../../wordlists/rockyou.txt"));
+        candidates.push(dir.join("wordlists/rockyou.txt"));
+    }
+    let home = PathBuf::from(env::var("HOME").unwrap_or_default());
+    candidates.push(home.join("devel/wifi-audit/wordlists/rockyou.txt"));
+    candidates.push(home.join("Library/Application Support/WiFiBandit/wordlists/rockyou.txt"));
+    candidates.push(home.join("Library/Application Support/Wi-Fi Audit/wordlists/rockyou.txt"));
+    candidates.push(home.join("wordlists/rockyou.txt"));
+    candidates.push(PathBuf::from("/usr/share/wordlists/rockyou.txt"));
+    if let Some(p) = candidates.into_iter().find(|p| p.is_file()) {
+        return p.canonicalize().unwrap_or(p).display().to_string();
+    }
+    String::new()
+}
+
+/// A sensible mutation preset. Hashcat ships best64 with every install; the panel only
+/// guesses the path, so an empty result means "no rules" rather than a made-up filename.
+fn default_rules() -> String {
+    // hashcat 8 ships best66; older installs still have best64. Either is a sane first
+    // mutation pass, and the panel's Default button means "the one this machine has".
+    for p in [
+        "/opt/homebrew/share/hashcat/rules/best66.rule",
+        "/opt/homebrew/share/hashcat/rules/best64.rule",
+        "/usr/local/share/hashcat/rules/best66.rule",
+        "/usr/local/share/hashcat/rules/best64.rule",
+        "/usr/share/hashcat/rules/best66.rule",
+        "/usr/share/hashcat/rules/best64.rule",
+    ] {
+        let pb = PathBuf::from(p);
+        if pb.is_file() {
+            return pb.canonicalize().unwrap_or(pb).display().to_string();
+        }
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(p) = local_usb::find_in_path("hashcat") {
+        // Homebrew puts the binary in .../bin and the rules in .../share/hashcat/rules.
+        // Canonicalise first: the bin/ entry is a symlink into the Cellar.
+        let p = p.canonicalize().unwrap_or(p);
+        if let Some(prefix) = p.parent().and_then(|bin| bin.parent()) {
+            for name in ["best66.rule", "best64.rule"] {
+                let rule = prefix.join("share/hashcat/rules").join(name);
+                if rule.is_file() {
+                    return rule.canonicalize().unwrap_or(rule).display().to_string();
+                }
+            }
+        }
+    }
+    // Last resort: the rule this repo authors for Polish alphanumeric suffixes.
+    if let Ok(exe) = env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let rule = dir.join("../../../../rules/pol-alnum.rule");
+        if rule.is_file() {
+            return rule.canonicalize().unwrap_or(rule).display().to_string();
+        }
+    }
+    String::new()
 }
 
 /// Which of the two local paths a native folder/file picker is answering for. Carried with the
@@ -106,6 +200,7 @@ fn default_audit_local() -> String {
 enum Pick {
     OutDir,
     Wordlist,
+    Rules,
 }
 
 /// The standard capture location as a display string. The path rules themselves live in the
@@ -146,13 +241,23 @@ fn native_env(country: &str) -> Vec<(String, String)> {
 ///   * `--auto 2` is deauth+handshake, `3` is crack; `--json` only ever on the survey, and never
 ///     together with `--auto` (the caller parses one shape or the other).
 /// Empty optional values are OMITTED rather than passed as "", so wifi-audit's defaults apply.
+#[derive(Clone, Copy, Debug, Default)]
+struct CrackFlags<'a> {
+    attack: u8,
+    wordlist: &'a str,
+    wordlist2: &'a str,
+    rules: &'a str,
+    mask: &'a str,
+    increment: bool,
+}
+
 fn native_args(
     action: Action,
     bssid: &str,
     chan: u32,
     secs: i32,
     out: &str,
-    wordlist: &str,
+    flags: &CrackFlags<'_>,
 ) -> Vec<String> {
     let mut a: Vec<String> = Vec::new();
     if !action.executes_radio() {
@@ -198,9 +303,26 @@ fn native_args(
         Action::CrackLocal => {
             a.push("--bssid".to_string());
             a.push(bssid.to_string());
-            if !wordlist.is_empty() {
+            a.push("--attack".to_string());
+            a.push(flags.attack.to_string());
+            if !flags.wordlist.is_empty() {
                 a.push("--wordlist".to_string());
-                a.push(wordlist.to_string());
+                a.push(flags.wordlist.to_string());
+            }
+            if flags.attack == 1 && !flags.wordlist2.is_empty() {
+                a.push("--wordlist2".to_string());
+                a.push(flags.wordlist2.to_string());
+            }
+            if !flags.rules.is_empty() {
+                a.push("--rules".to_string());
+                a.push(flags.rules.to_string());
+            }
+            if flags.attack == 3 && !flags.mask.is_empty() {
+                a.push("--mask".to_string());
+                a.push(flags.mask.to_string());
+            }
+            if flags.increment {
+                a.push("--increment".to_string());
             }
             a.push("--auto".to_string());
             a.push("3".to_string());
@@ -397,14 +519,14 @@ enum Msg {
 /// `rfd` is already the dialog mechanism in this app (the password-tools panel picks a wordlist with
 /// it), so the settings fields use the same one rather than spawning `osascript` as a second way to
 /// open a panel - two mechanisms drift, and only one of them would get fixed.
-fn system_pick(folder: bool) -> Option<String> {
+fn system_pick(which: Pick) -> Option<String> {
     let dlg = rfd::FileDialog::new();
-    let dlg = if folder {
-        dlg.set_title("Choose where captures are written")
-    } else {
-        dlg.set_title("Choose a wordlist")
+    let dlg = match which {
+        Pick::OutDir => dlg.set_title("Choose where captures are written"),
+        Pick::Wordlist => dlg.set_title("Choose a wordlist"),
+        Pick::Rules => dlg.set_title("Choose a hashcat rule file"),
     };
-    let picked = if folder { dlg.pick_folder() } else { dlg.pick_file() };
+    let picked = if which == Pick::OutDir { dlg.pick_folder() } else { dlg.pick_file() };
     picked.map(|p| p.display().to_string())
 }
 
@@ -546,9 +668,28 @@ fn crack_remote(tx: &Sender<Msg>, guest: &str, out: &str, rhost: &str, rhc: &str
     if scoped.is_empty() {
         return Err(format!("no hashes for the selected BSSID {bssid} in the newest capture - run a capture for THIS target first"));
     }
+    crack_remote_scoped(tx, &scoped, bssid, rhost, rhc, rwl)
+}
+
+/// Native counterpart: the capture is already on this Mac, so no guest SSH is needed. The
+/// hash still rides stdin into one self-cleaning remote session, exactly as the guest path.
+fn crack_remote_local(tx: &Sender<Msg>, dir: &str, rhost: &str, rhc: &str, rwl: &str, bssid: &str) -> Result<(), String> {
+    if !valid_mac(bssid) { return Err("no valid target selected".into()); }
+    let Some(hash) = newest_local_capture(dir) else {
+        return Err(format!("no .22000 capture in {dir} - capture a handshake first"));
+    };
+    tx.send(Msg::Line(format!("newest local capture: {}", hash.display()))).ok();
+    let raw = std::fs::read_to_string(&hash).map_err(|e| format!("cannot read {}: {e}", hash.display()))?;
+    let scoped = scope_22000(&raw, bssid);
+    if scoped.is_empty() {
+        return Err(format!("no hashes for the selected BSSID {bssid} in {} - capture one for THIS target first", hash.display()));
+    }
+    crack_remote_scoped(tx, &scoped, bssid, rhost, rhc, rwl)
+}
+
+fn crack_remote_scoped(tx: &Sender<Msg>, scoped: &[String], bssid: &str, rhost: &str, rhc: &str, rwl: &str) -> Result<(), String> {
     tx.send(Msg::Line(format!("{} hash(es) scoped to {bssid}", scoped.len()))).ok();
     let body = format!("{}\n", scoped.join("\n"));
-
     // one remote session; $p is remote-generated; trap guarantees cleanup
     let rc = format!(
         "p=$(mktemp /tmp/wifi-gui-XXXXXX) || exit 1; trap 'rm -f -- \"$p\"' EXIT; cat > \"$p\"; {} -m 22000 -a 0 \"$p\" {}",
@@ -558,7 +699,35 @@ fn crack_remote(tx: &Sender<Msg>, guest: &str, out: &str, rhost: &str, rhc: &str
     stream_run(tx, "ssh", &args, Some(&body), &[]) // hashes go to ssh stdin -> cat > "$p"
 }
 
+fn newest_local_capture(dir: &str) -> Option<PathBuf> {
+    std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "22000"))
+        .filter_map(|entry| {
+            entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .map(|modified| (modified, entry.path()))
+        })
+        .max_by_key(|(modified, _)| *modified)
+        .map(|(_, path)| path)
+}
+
 // ---------------------------------------------------------------- app
+
+/// What the operator chose for one network: attack shape, lists, rules, mask. Keyed by SSID
+/// (not BSSID) so the 2.4 and 5 GHz nodes of one mesh share one answer.
+#[derive(Clone, Debug, Default)]
+struct CrackProfile {
+    attack: u8,
+    wordlist: String,
+    wordlist2: String,
+    rules: String,
+    mask: String,
+    increment: bool,
+}
 
 struct App {
     #[cfg(target_os = "macos")]
@@ -582,6 +751,16 @@ struct App {
     country: String,     // regulatory code for the native backend, e.g. PL
     local_out: String,   // defaults to the standard macOS location; see default_captures_dir
     local_wordlist: String,
+    local_wordlist2: String,
+    local_rules: String,
+    // hashcat attack shape, shared by both backends. 0 dictionary, 1 two lists, 3 mask.
+    attack: u8,
+    wordlist2: String,
+    rules: String,
+    mask: String,
+    increment: bool,
+    profile_key: Option<String>,
+    profiles: HashMap<String, CrackProfile>,
     guest: String,
     audit_bin: String,
     out_dir: String,
@@ -620,6 +799,8 @@ struct App {
     rx: Option<Receiver<Msg>>,
     tx: Option<Sender<Msg>>,
     log: Vec<String>,
+    /// First click on Delete in the capture browser; the second one removes the file.
+    pending_delete: Option<PathBuf>,
 }
 
 impl Default for App {
@@ -642,7 +823,16 @@ impl Default for App {
             audit_local: default_audit_local(),
             country: "PL".into(),
             local_out: default_captures_dir(),
-            local_wordlist: String::new(),
+            local_wordlist: default_wordlist(),
+            local_wordlist2: String::new(),
+            local_rules: String::new(),
+            attack: 0,
+            wordlist2: String::new(),
+            rules: String::new(),
+            mask: String::new(),
+            increment: false,
+            profile_key: None,
+            profiles: HashMap::new(),
             guest: "kali@192.168.64.4".into(),
             audit_bin: "/home/kali/wifi-audit/target/release/wifi-audit".into(),
             out_dir: "/home/kali/captures".into(),
@@ -668,10 +858,11 @@ impl Default for App {
             last_action: None,
             rx: Some(rx),
             tx: Some(tx),
+            pending_delete: None,
             log: vec![if native_available() {
-                "wifi-gui ready. Radio: this Mac (userspace mt76x2u) - no VM, no root.".into()
+                "WiFiBandit ready. Radio: this Mac (userspace mt76x2u) - no VM, no root.".into()
             } else {
-                "wifi-gui ready. The card must be attached to the Kali VM first.".into()
+                "WiFiBandit ready. The card must be attached to the Kali VM first.".into()
             }],
         };
         // The capture directory is created here rather than at first use, so a failure to make it
@@ -768,10 +959,9 @@ impl App {
 
     /// Open the system panel for one of the two local paths. On its own thread: the panel is modal
     fn pick(&mut self, which: Pick) {
-        let folder = which == Pick::OutDir;
         if let Some(tx) = self.tx.clone() {
             thread::spawn(move || {
-                if let Some(p) = system_pick(folder) {
+                if let Some(p) = system_pick(which) {
                     tx.send(Msg::Picked(which, p)).ok();
                 }
             });
@@ -841,6 +1031,10 @@ impl App {
                                 self.local_wordlist.clone_from(&path);
                                 self.push(format!("Wordlist: {path}"));
                             }
+                            Pick::Rules => {
+                                self.local_rules.clone_from(&path);
+                                self.push(format!("Hashcat rules: {path}"));
+                            }
                         }
                     }
                     Msg::Done(Ok(())) => {
@@ -898,6 +1092,44 @@ impl App {
         Ok(())
     }
 
+    /// Keep one crack shape per SSID. Called from the target view, which runs after every
+    /// selection change; the equality check makes the per-frame call free.
+    fn switch_crack_profile(&mut self, key: Option<String>) {
+        if !self.native {
+            self.profile_key = None;
+            return;
+        }
+        if self.profile_key.as_deref() == key.as_deref() {
+            return;
+        }
+        if let Some(old) = self.profile_key.take() {
+            self.profiles.insert(
+                old,
+                CrackProfile {
+                    attack: self.attack,
+                    wordlist: self.local_wordlist.clone(),
+                    wordlist2: self.local_wordlist2.clone(),
+                    rules: self.local_rules.clone(),
+                    mask: self.mask.clone(),
+                    increment: self.increment,
+                },
+            );
+        }
+        let Some(key) = key else { return };
+        let profile = self.profiles.get(&key).cloned().unwrap_or_else(|| CrackProfile {
+            attack: 0,
+            wordlist: default_wordlist(),
+            ..Default::default()
+        });
+        self.attack = profile.attack;
+        self.local_wordlist = profile.wordlist;
+        self.local_wordlist2 = profile.wordlist2;
+        self.local_rules = profile.rules;
+        self.mask = profile.mask;
+        self.increment = profile.increment;
+        self.profile_key = Some(key);
+    }
+
     fn start(&mut self, action: Action) {
         if self.busy || self.live_radio_busy() {
             self.push("busy - wait for the current job");
@@ -923,6 +1155,57 @@ impl App {
             self.push("remote GPU host is empty - fill Remote host (user@ip)");
             return;
         }
+        // A crack with a missing shape is a no-op that used to disappear into the log. Refuse it
+        // here, where the target page can show the reason next to the button.
+        let attack = self.attack;
+        let (wl, wl2, rules, mask, increment, local) = if self.native {
+            (
+                self.local_wordlist.trim().to_string(),
+                self.local_wordlist2.trim().to_string(),
+                self.local_rules.trim().to_string(),
+                self.mask.trim().to_string(),
+                self.increment,
+                true,
+            )
+        } else {
+            (
+                self.wordlist.trim().to_string(),
+                self.wordlist2.trim().to_string(),
+                self.rules.trim().to_string(),
+                self.mask.trim().to_string(),
+                self.increment,
+                false,
+            )
+        };
+        if action == Action::CrackLocal {
+            let shape = match attack {
+                0 if wl.is_empty() => Err("choose a wordlist before cracking"),
+                1 if wl.is_empty() || wl2.is_empty() => {
+                    Err("attack 1 needs two wordlists (left and right)")
+                }
+                3 if mask.is_empty() => Err("attack 3 needs a mask"),
+                0 | 1 | 3 => Ok(()),
+                _ => Err("attack must be Dictionary, Two lists or Mask"),
+            };
+            if let Err(reason) = shape {
+                self.push(reason);
+                return;
+            }
+            if attack != 3 && local {
+                for (what, path) in [("wordlist", &wl), ("second wordlist", &wl2), ("rule file", &rules)] {
+                    if !path.is_empty() && !PathBuf::from(path).is_file() {
+                        self.push(format!("{what} not found: {path}"));
+                        return;
+                    }
+                }
+            }
+            for path in [&wl, &wl2, &rules, &mask] {
+                if !valid_local_path(path) {
+                    self.push("A crack setting contains characters that cannot be used.");
+                    return;
+                }
+            }
+        }
         if action == Action::DeauthCapture {
             if let Err(error) = self.validate_deauth_client() {
                 self.push(format!("[ERROR] {error}"));
@@ -946,7 +1229,19 @@ impl App {
         // ---- native backend: run wifi-audit on THIS machine, no ssh, no guest, no root.
         if self.native {
             if action == Action::CrackRemote {
-                self.push("remote crack reads the capture from the guest; switch Radio backend to the Kali guest.");
+                let tx = self.tx.clone().unwrap();
+                let out = self.local_out.trim().to_string();
+                let rhost = self.remote_host.clone();
+                let rhc = self.remote_hashcat_bin.clone();
+                let rwl = self.remote_wordlist.clone();
+                self.busy = true;
+                self.last_action = Some(action);
+                self.record_event("Remote crack started (native capture)");
+                self.push(format!("--- {} · this Mac → {rhost} ---", describe(action)));
+                thread::spawn(move || {
+                    let r = crack_remote_local(&tx, &out, &rhost, &rhc, &rwl, &bssid);
+                    tx.send(Msg::Done(r)).ok();
+                });
                 return;
             }
             let bin = self.audit_local.trim().to_string();
@@ -960,8 +1255,7 @@ impl App {
                 return;
             }
             let out = self.local_out.trim().to_string();
-            let wl = self.local_wordlist.trim().to_string();
-            if !valid_local_path(&out) || !valid_local_path(&wl) || !valid_local_path(&bin) {
+            if !valid_local_path(&out) || !valid_local_path(&bin) {
                 self.push("A local path setting contains characters that cannot be used.");
                 return;
             }
@@ -980,7 +1274,15 @@ impl App {
             thread::spawn(move || {
                 // No per-backend flags: the child is told which radio to use through its environment,
                 // and the chosen station rides stdin - the same contract the guest path already uses.
-                let a = native_args(action, &bssid, chan, secs, &out, &wl);
+                let flags = CrackFlags {
+                    attack,
+                    wordlist: &wl,
+                    wordlist2: &wl2,
+                    rules: &rules,
+                    mask: &mask,
+                    increment,
+                };
+                let a = native_args(action, &bssid, chan, secs, &out, &flags);
                 let refs: Vec<&str> = a.iter().map(|s| s.as_str()).collect();
                 let owned_env = native_env(&cc);
                 let env: Vec<(&str, &str)> =
@@ -1001,7 +1303,6 @@ impl App {
         let guest = self.guest.clone();
         let bin = self.audit_bin.clone();
         let out = self.out_dir.clone();
-        let wl = self.wordlist.clone();
         let secs = self.seconds;
         let rhost = self.remote_host.clone();
         let rhc = self.remote_hashcat_bin.clone();
@@ -1036,7 +1337,25 @@ impl App {
                     tx.send(Msg::Done(stream_run(&tx, "ssh", &args, Some(&client), &[]))).ok();
                 }
                 Action::CrackLocal => {
-                    let remote = format!("sudo {bin} --bssid {bssid} --auto 3 --wordlist {wl} --out {out}", wl = sh_quote(&wl), out = sh_quote(&out));
+                    let mut remote = format!(
+                        "sudo {bin} --bssid {bssid} --attack {attack} --auto 3 --out {out}",
+                        out = sh_quote(&out)
+                    );
+                    if !wl.is_empty() {
+                        remote.push_str(&format!(" --wordlist {}", sh_quote(&wl)));
+                    }
+                    if attack == 1 && !wl2.is_empty() {
+                        remote.push_str(&format!(" --wordlist2 {}", sh_quote(&wl2)));
+                    }
+                    if !rules.is_empty() {
+                        remote.push_str(&format!(" --rules {}", sh_quote(&rules)));
+                    }
+                    if attack == 3 && !mask.is_empty() {
+                        remote.push_str(&format!(" --mask {}", sh_quote(&mask)));
+                    }
+                    if increment {
+                        remote.push_str(" --increment");
+                    }
                     let args = ["-o", "BatchMode=yes", guest_s, remote.as_str()];
                     tx.send(Msg::Done(stream_run(&tx, "ssh", &args, None, &[]))).ok();
                 }
@@ -1066,7 +1385,7 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
     eframe::run_native(
-        "Wi-Fi Audit",
+        "WiFiBandit",
         opts,
         Box::new(|cc| {
             interface::configure(&cc.egui_ctx);
@@ -1378,7 +1697,7 @@ mod tests {
 
     #[test]
     fn native_survey_hops_bands_and_never_triggers_an_action() {
-        let a = native_args(Action::Scan, "", 1, 45, "", "");
+        let a = native_args(Action::Scan, "", 1, 45, "", &CrackFlags::default());
         // a survey must scan the whole room: --chan 0 = hop, not the target's channel
         assert_eq!(flag_val(&a, "--chan"), Some("0"), "{a:?}");
         assert_eq!(flag_val(&a, "--seconds"), Some("45"));
@@ -1388,7 +1707,7 @@ mod tests {
 
     #[test]
     fn native_deauth_locks_the_target_channel_and_leaves_the_station_for_stdin() {
-        let a = native_args(Action::DeauthCapture, "02:00:5e:10:00:a1", 1, 35, "/Users/x/captures", "");
+        let a = native_args(Action::DeauthCapture, "02:00:5e:10:00:a1", 1, 35, "/Users/x/captures", &CrackFlags::default());
         assert_eq!(flag_val(&a, "--bssid"), Some("02:00:5e:10:00:a1"));
         assert_eq!(flag_val(&a, "--chan"), Some("1"), "an action locks the target channel");
         assert_eq!(flag_val(&a, "--auto"), Some("2"));
@@ -1400,7 +1719,7 @@ mod tests {
 
     #[test]
     fn native_harvest_is_passive_and_carries_no_client() {
-        let a = native_args(Action::Pmkid, "02:00:5e:10:00:a1", 1, 60, "", "");
+        let a = native_args(Action::Pmkid, "02:00:5e:10:00:a1", 1, 60, "", &CrackFlags::default());
         assert_eq!(flag_val(&a, "--auto"), Some("1"));
         assert_eq!(flag_val(&a, "--bssid"), Some("02:00:5e:10:00:a1"));
         assert_eq!(flag_val(&a, "--chan"), Some("1"));
@@ -1414,7 +1733,8 @@ mod tests {
         // backend and country travel through the child's environment; if they ever appear in argv
         // again there are two ways to say one thing, which is what this removed
         for act in [Action::Scan, Action::Pmkid, Action::DeauthCapture, Action::CrackLocal] {
-            let a = native_args(act, "aa:bb:cc:dd:ee:ff", 1, 30, "/tmp/o", "/tmp/w.txt");
+            let flags = CrackFlags { wordlist: "/tmp/w.txt", ..Default::default() };
+            let a = native_args(act, "aa:bb:cc:dd:ee:ff", 1, 30, "/tmp/o", &flags);
             for banned in ["--backend", "--country", "--client"] {
                 assert!(!a.iter().any(|s| s == banned), "{banned} must not be argv: {a:?}");
             }
@@ -1439,7 +1759,7 @@ mod tests {
 
     #[test]
     fn native_argv_is_execv_not_shell_and_omits_empty_optionals() {
-        let a = native_args(Action::CrackLocal, "aa:bb:cc:dd:ee:ff", 0, 30, "", "");
+        let a = native_args(Action::CrackLocal, "aa:bb:cc:dd:ee:ff", 0, 30, "", &CrackFlags::default());
         // the guest path wraps values in single quotes for a remote shell; this one has no shell, so
         // quoting would be passed THROUGH as literal quote characters inside a filename
         assert!(!a.iter().any(|s| s.starts_with('\'')), "shell quoting leaked into argv: {a:?}");
@@ -1454,20 +1774,79 @@ mod tests {
     }
 
     #[test]
+    fn crack_profiles_are_kept_per_ssid() {
+        let mut app = App::default();
+        app.native = true;
+        app.profiles.clear();
+        app.switch_crack_profile(Some("HOME".into()));
+        app.local_wordlist = "/lists/home.txt".into();
+        app.local_rules = "/rules/home.rule".into();
+        app.switch_crack_profile(Some("CAFE".into()));
+        app.local_wordlist = "/lists/cafe.txt".into();
+        app.switch_crack_profile(Some("HOME".into()));
+        assert_eq!(app.local_wordlist, "/lists/home.txt");
+        assert_eq!(app.local_rules, "/rules/home.rule");
+        app.switch_crack_profile(Some("CAFE".into()));
+        assert_eq!(app.local_wordlist, "/lists/cafe.txt");
+    }
+
+    #[test]
+    fn default_rules_is_either_absent_or_a_real_file() {
+        let p = default_rules();
+        assert!(p.is_empty() || PathBuf::from(&p).is_file(), "{p}");
+    }
+
+    #[test]
+    fn native_crack_carries_the_attack_shape() {
+        let flags = CrackFlags {
+            attack: 1,
+            wordlist: "/lists/left.txt",
+            wordlist2: "/lists/right.txt",
+            rules: "/rules/best64.rule",
+            mask: "",
+            increment: false,
+        };
+        let a = native_args(Action::CrackLocal, "aa:bb:cc:dd:ee:ff", 1, 30, "/out", &flags);
+        assert_eq!(flag_val(&a, "--attack"), Some("1"), "{a:?}");
+        assert_eq!(flag_val(&a, "--wordlist"), Some("/lists/left.txt"), "{a:?}");
+        assert_eq!(flag_val(&a, "--wordlist2"), Some("/lists/right.txt"), "{a:?}");
+        assert_eq!(flag_val(&a, "--rules"), Some("/rules/best64.rule"), "{a:?}");
+        assert!(!a.iter().any(|s| s == "--increment"), "{a:?}");
+    }
+
+    #[test]
+    fn native_mask_carries_mask_and_increment() {
+        let flags = CrackFlags {
+            attack: 3,
+            wordlist: "",
+            wordlist2: "",
+            rules: "",
+            mask: "?u?l?l?l?l?d?d",
+            increment: true,
+        };
+        let a = native_args(Action::CrackLocal, "aa:bb:cc:dd:ee:ff", 1, 30, "/out", &flags);
+        assert_eq!(flag_val(&a, "--attack"), Some("3"), "{a:?}");
+        assert_eq!(flag_val(&a, "--mask"), Some("?u?l?l?l?l?d?d"), "{a:?}");
+        assert!(a.iter().any(|s| s == "--increment"), "{a:?}");
+        assert!(!a.iter().any(|s| s == "--wordlist"), "{a:?}");
+    }
+
+    #[test]
     fn refused_actions_produce_no_radio_arguments() {
         // remote crack is a guest concept; the builder must not be able to assemble an --auto the
         // backend cannot honour if that gate is ever removed.
         for act in [Action::CrackRemote] {
-            let a = native_args(act, "aa:bb:cc:dd:ee:ff", 1, 20, "/tmp/o", "/tmp/w.txt");
+            let flags = CrackFlags { wordlist: "/tmp/w.txt", ..Default::default() };
+            let a = native_args(act, "aa:bb:cc:dd:ee:ff", 1, 20, "/tmp/o", &flags);
             assert!(a.is_empty(), "refused action must build nothing: {a:?}");
         }
     }
 
     #[test]
     fn seconds_is_never_zero_or_negative_for_the_radio() {
-        let a = native_args(Action::Scan, "", 0, 0, "", "");
+        let a = native_args(Action::Scan, "", 0, 0, "", &CrackFlags::default());
         assert_eq!(flag_val(&a, "--seconds"), Some("1"), "zero would mean no survey window");
-        let b = native_args(Action::Scan, "", 0, -5, "", "");
+        let b = native_args(Action::Scan, "", 0, -5, "", &CrackFlags::default());
         assert_eq!(flag_val(&b, "--seconds"), Some("1"));
     }
 }

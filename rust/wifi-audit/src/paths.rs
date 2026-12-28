@@ -505,12 +505,15 @@ mod tests {
             );
             assert!(ensure_out(&shared.join("Captures")).is_err());
         }
-        // The predicate itself, with synthetic inputs, so the rule is tested without needing the OS
-        // to have a private group (this host has none).
-        assert!(group_is_private_group("exampleuser", 501, &[0, 501, 501]));
-        assert!(!group_is_private_group("exampleuser", 20, &[0, 501, 501]), "gid must equal the uid");
-        assert!(!group_is_private_group("staff", 20, &[0, 501, 501]), "a shared name is not private");
-        assert!(!group_is_private_group("exampleuser", 501, &[0]), "not in the trusted set");
+        // The predicate resolves the uid it is given (group_is_private_group compares the
+        // passwd name), so this test has to use the account actually running it. The old
+        // literal was the developer's own name and broke for everyone else.
+        let me = uid();
+        let name = name_of_uid(me).expect("the current uid resolves to a passwd name");
+        assert!(group_is_private_group(&name, me, &[0, me, me]));
+        assert!(!group_is_private_group(&name, 20, &[0, me, me]), "gid must equal the uid");
+        assert!(!group_is_private_group("staff", 20, &[0, me, me]), "a shared name is not private");
+        assert!(!group_is_private_group(&name, me, &[0]), "not in the trusted set");
 
         // A group that cannot be resolved at all is not trusted either.
         let ghost = base.join("ghostgroup");

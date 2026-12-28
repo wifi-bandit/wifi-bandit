@@ -7,8 +7,8 @@ Wi-Fi audit tool for networks you own: a Rust CLI (`wifi-audit`), a macOS panel
 
 | What | Command | Baseline |
 |---|---|---|
-| CLI + lib | `cd rust/wifi-audit && cargo test --offline` | 89 pass, 12 ignored |
-| Panel | `cd rust/wifi-gui && cargo test --offline` | 25 pass |
+| CLI + lib | `cd rust/wifi-audit && cargo test --offline` | 93 pass, 12 ignored |
+| Panel | `cd rust/wifi-gui && cargo test --offline` | 32 pass |
 | Root capture gate | `bash bin/test-save-out.sh` (from repo root, on the host) | 17 assertions |
 
 - **Never `cargo test` as root.** The ancestry/ownership tests create scratch under `$HOME`

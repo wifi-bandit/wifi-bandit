@@ -761,7 +761,15 @@ struct Cfg {
     keep_raw: bool,
     parse_csv: PathBuf,
     auto: String,
+    // hashcat attack shape. 0 = dictionary, 1 = combinator (two lists), 3 = mask.
+    attack: u8,
     wordlist: String,
+    wordlist2: String,
+    rules: Vec<String>,
+    rule_left: String,
+    rule_right: String,
+    mask: String,
+    increment: bool,
     json: bool,
     // Regulatory country for the native backend, from $WIFI_AUDIT_COUNTRY. NOT a flag: the GUI is
     // the primary caller and it configures the child through the environment, the same way it pipes
@@ -791,7 +799,17 @@ fn parse_args() -> Result<Cfg, String> {
             "--iface" => { c.mon = value_at(&args, i - 1, "--iface")?; i += 1; }
             "--parse-csv" => { c.parse_csv = PathBuf::from(value_at(&args, i - 1, "--parse-csv")?); i += 1; }
             "--auto" => { c.auto = value_at(&args, i - 1, "--auto")?; i += 1; }
+            "--attack" => {
+                c.attack = value_at(&args, i - 1, "--attack")?.parse().map_err(|_| "bad --attack (0, 1 or 3)".to_string())?;
+                i += 1;
+            }
             "--wordlist" => { c.wordlist = value_at(&args, i - 1, "--wordlist")?; i += 1; }
+            "--wordlist2" => { c.wordlist2 = value_at(&args, i - 1, "--wordlist2")?; i += 1; }
+            "--rules" => { c.rules.push(value_at(&args, i - 1, "--rules")?); i += 1; }
+            "--rule-left" => { c.rule_left = value_at(&args, i - 1, "--rule-left")?; i += 1; }
+            "--rule-right" => { c.rule_right = value_at(&args, i - 1, "--rule-right")?; i += 1; }
+            "--mask" => { c.mask = value_at(&args, i - 1, "--mask")?; i += 1; }
+            "--increment" => c.increment = true,
             "--json" => c.json = true,
             "--keep-raw" => c.keep_raw = true,
             "-h" | "--help" => { print!("{HELP}"); std::process::exit(0); }
@@ -815,6 +833,9 @@ fn parse_args() -> Result<Cfg, String> {
     if !c.bssid.is_empty() {
         c.bssid = normalize_mac(&c.bssid).ok_or_else(|| format!("--bssid must be aa:bb:cc:dd:ee:ff or aabbccddeeff, got '{}'", c.bssid))?;
     }
+    if !matches!(c.attack, 0 | 1 | 3) {
+        return Err("--attack must be 0 (dictionary), 1 (two lists) or 3 (mask)".into());
+    }
     Ok(c)
 }
 
@@ -835,8 +856,16 @@ wifi-audit - recon, feasibility verdict, then a menu of what actually applies
   --keep-raw        also keep the CHANNEL-WIDE pcap (contains neighbours' frames)
   --auto N          run menu item N and exit
   --json            print the survey as JSON and exit (for the GUI; works with --parse-csv)
-  --wordlist FILE   wordlist for the dictionary attack (action 3);
+  --wordlist FILE   first wordlist (dictionary / left side of a combinator);
                     default: /usr/share/wordlists/rockyou.txt
+  --attack N        hashcat attack: 0 dictionary (default), 1 two wordlists,
+                    3 mask. The same flags work on the native and guest backends.
+  --wordlist2 FILE  right-hand wordlist for --attack 1
+  --rules FILE      hashcat rule file (-r); repeatable
+  --rule-left RULE  single rule for the left word (-j), combinator only
+  --rule-right RULE single rule for the right word (-k), combinator only
+  --mask MASK       hashcat mask for --attack 3, e.g. '?u?l?l?l?l?d?d'
+  --increment       try shorter masks first (--increment, mask attack)
   --parse-csv FILE  resolve a target from a saved survey: no radio, no root
 
   ENVIRONMENT (not flags - the GUI configures the child this way)
@@ -1048,6 +1077,63 @@ fn action_deauth(cfg: &Cfg, mon: &str, target: &str, clients: &[String], work: &
     capture_hashes(cfg, mon, target, work, "handshake", 60)
 }
 
+/// Build the hashcat argv once, so the guest and native paths cannot drift in which flags
+/// they accept. `hashcat` itself is the only program that sees these values; no shell is
+/// involved on the native path, and the guest command is assembled from the same list.
+fn hashcat_argv(cfg: &Cfg, hash: &Path) -> Result<Vec<String>, String> {
+    let attack = cfg.attack.to_string();
+    let mut a = vec![
+        "-m".to_string(),
+        "22000".to_string(),
+        "-a".to_string(),
+        attack,
+        hash.to_string_lossy().into_owned(),
+    ];
+    match cfg.attack {
+        0 => {
+            if cfg.wordlist.is_empty() {
+                return Err("no wordlist for the dictionary attack - pass --wordlist FILE".into());
+            }
+            a.push(cfg.wordlist.clone());
+            for rule in &cfg.rules {
+                a.push("-r".into());
+                a.push(rule.clone());
+            }
+        }
+        1 => {
+            if cfg.wordlist.is_empty() || cfg.wordlist2.is_empty() {
+                return Err("attack 1 needs two lists - pass --wordlist and --wordlist2".into());
+            }
+            a.push(cfg.wordlist.clone());
+            a.push(cfg.wordlist2.clone());
+            for rule in &cfg.rules {
+                a.push("-r".into());
+                a.push(rule.clone());
+            }
+            if !cfg.rule_left.is_empty() {
+                a.push("-j".into());
+                a.push(cfg.rule_left.clone());
+            }
+            if !cfg.rule_right.is_empty() {
+                a.push("-k".into());
+                a.push(cfg.rule_right.clone());
+            }
+        }
+        3 => {
+            if cfg.mask.is_empty() {
+                return Err("attack 3 needs --mask, e.g. '?u?l?l?l?l?d?d'".into());
+            }
+            a.push(cfg.mask.clone());
+            if cfg.increment {
+                a.push("--increment".into());
+            }
+        }
+        _ => return Err("--attack must be 0, 1 or 3".into()),
+    }
+    a.push("--restore-disable".into());
+    Ok(a)
+}
+
 fn action_crack(cfg: &Cfg, target: &str) {
     let hash = match newest(&cfg.out, "22000") {
         Some(h) => h,
@@ -1064,15 +1150,26 @@ fn action_crack(cfg: &Cfg, target: &str) {
     if let Err(e) = write_secure(&out, scoped.join("\n").as_bytes()) { println!("cannot write scoped hash: {e}"); return; }
     println!("{} target hash(es) scoped -> {}", scoped.len(), out.display());
 
-    let wl = if !cfg.wordlist.is_empty() { cfg.wordlist.clone() }
-        else if Path::new("/usr/share/wordlists/rockyou.txt").exists() { "/usr/share/wordlists/rockyou.txt".into() }
-        else { println!("no wordlist found - pass --wordlist FILE"); return; };
+    let mut cracked = cfg.clone();
+    if cracked.attack != 3 && cracked.wordlist.is_empty() {
+        if Path::new("/usr/share/wordlists/rockyou.txt").exists() {
+            cracked.wordlist = "/usr/share/wordlists/rockyou.txt".into();
+        } else {
+            println!("no wordlist found - pass --wordlist FILE");
+            return;
+        }
+    }
     if !which("hashcat") { println!("hashcat not installed in guest (apt install hashcat)"); return; }
 
+    let argv = match hashcat_argv(&cracked, &out) {
+        Ok(a) => a,
+        Err(e) => { println!("{e}"); return; }
+    };
     println!("note: guest hashcat is CPU-only (no GPU passthrough into the VM).");
     println!("      for a hard key, scp hash.scope.22000 to the 4090 host instead.");
-    println!("running: hashcat -m 22000 -a 0 {} {}", out.display(), wl);
-    let code = run_inherit("hashcat", &["-m", "22000", "-a", "0", out.to_str().unwrap(), &wl]);
+    println!("running: hashcat {}", argv.join(" "));
+    let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+    let code = run_inherit("hashcat", &refs);
     println!("hashcat exited {code}  (0 = cracked, 1 = exhausted / no result)");
 }
 
@@ -2024,5 +2121,63 @@ mod tests {
                 let _ = fs::remove_dir_all(&d);
             }
         }
+    }
+
+    fn crack_cfg(attack: u8) -> Cfg {
+        Cfg {
+            attack,
+            wordlist: "/lists/left.txt".into(),
+            wordlist2: "/lists/right.txt".into(),
+            rules: vec!["/rules/best64.rule".into(), "/rules/pol.rule".into()],
+            rule_left: "c".into(),
+            rule_right: "$1".into(),
+            mask: "?u?l?l?l?l?d?d".into(),
+            increment: true,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn hashcat_argv_dictionary_carries_rules() {
+        let a = hashcat_argv(&crack_cfg(0), Path::new("/out/hash.22000")).unwrap();
+        assert_eq!(&a[..5], ["-m", "22000", "-a", "0", "/out/hash.22000"], "{a:?}");
+        assert_eq!(a[5], "/lists/left.txt", "{a:?}");
+        // -r is repeated for every rules file, in order
+        assert_eq!(a[6..], ["-r", "/rules/best64.rule", "-r", "/rules/pol.rule", "--restore-disable"], "{a:?}");
+    }
+
+    #[test]
+    fn hashcat_argv_combinator_names_both_lists_and_per_side_rules() {
+        let a = hashcat_argv(&crack_cfg(1), Path::new("/out/hash.22000")).unwrap();
+        assert_eq!(a[3], "1", "{a:?}");
+        assert_eq!(&a[5..7], ["/lists/left.txt", "/lists/right.txt"], "{a:?}");
+        assert!(a.windows(2).any(|w| w == ["-j", "c"]), "{a:?}");
+        assert!(a.windows(2).any(|w| w == ["-k", "$1"]), "{a:?}");
+        assert!(a.windows(2).any(|w| w == ["-r", "/rules/best64.rule"]), "{a:?}");
+    }
+
+    #[test]
+    fn hashcat_argv_mask_uses_the_mask_and_increment() {
+        let a = hashcat_argv(&crack_cfg(3), Path::new("/out/hash.22000")).unwrap();
+        assert_eq!(a[3], "3", "{a:?}");
+        assert_eq!(a[5], "?u?l?l?l?l?d?d", "{a:?}");
+        assert!(a.iter().any(|s| s == "--increment"), "{a:?}");
+        assert!(!a.iter().any(|s| s == "/lists/left.txt"), "mask must not carry a wordlist: {a:?}");
+    }
+
+    #[test]
+    fn hashcat_argv_refuses_incomplete_attack_shapes() {
+        let mut c = crack_cfg(0);
+        c.wordlist.clear();
+        assert!(hashcat_argv(&c, Path::new("/out/hash.22000")).is_err());
+        let mut c = crack_cfg(1);
+        c.wordlist2.clear();
+        assert!(hashcat_argv(&c, Path::new("/out/hash.22000")).is_err());
+        let mut c = crack_cfg(3);
+        c.mask.clear();
+        assert!(hashcat_argv(&c, Path::new("/out/hash.22000")).is_err());
+        let mut c = crack_cfg(0);
+        c.attack = 2;
+        assert!(hashcat_argv(&c, Path::new("/out/hash.22000")).is_err());
     }
 }

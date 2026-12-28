@@ -20,7 +20,7 @@ struct Navigation {
 define_class!(
     #[unsafe(super = NSObject)]
     #[thread_kind = MainThreadOnly]
-    #[name = "WiFiAuditNavigationDelegate"]
+    #[name = "WiFiBanditNavigationDelegate"]
     #[ivars = Navigation]
     struct Delegate;
 
@@ -66,8 +66,10 @@ impl Delegate {
         item.setToolTip(Some(id));
         let symbol = match page {
             View::Survey => "wifi",
+            View::Tools => "wrench.and.screwdriver",
             View::PasswordPolicy => "checkmark.shield",
             View::FileCatalog => "folder",
+            View::Captures => "doc.text.magnifyingglass",
             View::Activity => "waveform.path.ecg",
             View::Settings => "gearshape",
         };
@@ -120,7 +122,7 @@ impl Toolbar {
         });
         let delegate: Retained<Delegate> = unsafe { msg_send![super(delegate), init] };
         let bar =
-            NSToolbar::initWithIdentifier(NSToolbar::alloc(mtm), ns_string!("WiFiAudit.Pages"));
+            NSToolbar::initWithIdentifier(NSToolbar::alloc(mtm), ns_string!("WiFiBandit.Pages"));
         bar.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
         bar.setDisplayMode(NSToolbarDisplayMode::IconAndLabel);
         window.setToolbarStyle(NSWindowToolbarStyle::Preference);
@@ -137,9 +139,14 @@ impl Toolbar {
     }
 
     pub(super) fn sync(&self, view: View) {
-        if self.displayed.replace(Some(view)) != Some(view) {
+        // Sub-pages reached from Tools highlight Tools, not a toolbar item that does not exist.
+        let shown = match view {
+            View::Captures | View::PasswordPolicy | View::FileCatalog => View::Tools,
+            other => other,
+        };
+        if self.displayed.replace(Some(shown)) != Some(shown) {
             self.bar
-                .setSelectedItemIdentifier(Some(&NSString::from_str(view.title())));
+                .setSelectedItemIdentifier(Some(&NSString::from_str(shown.title())));
         }
     }
 }

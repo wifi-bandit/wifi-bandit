@@ -51,7 +51,7 @@ use std::thread::{self, sleep};
 use std::time::{Duration, Instant};
 
 use crate::{
-    akm_suites, aps_to_json, build_verdict, check_outdir, make_work, newest,
+    akm_suites, aps_to_json, build_verdict, check_outdir, hashcat_argv, make_work, newest,
     normalize_mac, pick_target, pmf_from_rsn_cap, print_verdict, resolve, sanitize, scope_22000,
     suites_to_akm, verify_work_dir, which, write_secure, Akm, Ap, Cfg, Resolution,
 };
@@ -1258,13 +1258,33 @@ fn native_crack(cfg: &Cfg, target: &str) -> i32 {
         return 1;
     }
     println!("  newest capture: {} ({} hash(es) scoped to {target})", hash.display(), scoped.len());
-    if cfg.wordlist.is_empty() {
+    if cfg.attack != 3 && cfg.wordlist.is_empty() {
         println!("  no --wordlist given; nothing to try");
         return 2;
     }
-    if !Path::new(&cfg.wordlist).is_file() {
+    if cfg.attack != 3 && !Path::new(&cfg.wordlist).is_file() {
         println!("  wordlist not found: {}", cfg.wordlist);
         return 2;
+    }
+    if cfg.attack == 1 {
+        if cfg.wordlist2.is_empty() {
+            println!("  attack 1 needs --wordlist2 (the right-hand list)");
+            return 2;
+        }
+        if !Path::new(&cfg.wordlist2).is_file() {
+            println!("  second wordlist not found: {}", cfg.wordlist2);
+            return 2;
+        }
+    }
+    if cfg.attack == 3 && cfg.mask.is_empty() {
+        println!("  attack 3 needs --mask");
+        return 2;
+    }
+    for rule in &cfg.rules {
+        if !Path::new(rule).is_file() {
+            println!("  rule file not found: {rule}");
+            return 2;
+        }
     }
     let work = match make_work(&cfg.out) {
         Ok(w) => w,
@@ -1279,9 +1299,17 @@ fn native_crack(cfg: &Cfg, target: &str) -> i32 {
         let _ = fs::remove_dir_all(&work);
         return 2;
     }
-    println!("  hashcat -m 22000 -a 0 {} {}", pinned.display(), cfg.wordlist);
+    let argv = match hashcat_argv(cfg, &pinned) {
+        Ok(a) => a,
+        Err(e) => {
+            println!("  {e}");
+            let _ = fs::remove_dir_all(&work);
+            return 2;
+        }
+    };
+    println!("  hashcat {}", argv.join(" "));
     let code = Command::new("hashcat")
-        .args(["-m", "22000", "-a", "0", &pinned.display().to_string(), &cfg.wordlist, "--restore-disable"])
+        .args(&argv)
         .status()
         .map(|s| s.code().unwrap_or(1))
         .unwrap_or(1);
@@ -3168,7 +3196,7 @@ exit 0
     fn fast_transition_is_read_off_the_frame_and_not_inferred_from_silence() {
         // The claim this replaces was a hedge forced by a missing tshark field. Elements are in the
         // frame, so the tool can now answer it: FTIE is tag 55, Mobility Domain 54, RSNXE 191.
-        let ap = [0xe0u8, 0x63, 0xda, 0x28, 0xa5, 0xce];
+        let ap = [0x02u8, 0x00, 0x5e, 0x10, 0x00, 0xa3];
         let ie = |tag: u8, v: &[u8]| -> Vec<u8> {
             let mut o = vec![tag, v.len() as u8];
             o.extend_from_slice(v);

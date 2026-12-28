@@ -72,6 +72,29 @@ two ways to say one thing is two ways to drift apart.
 RSNXE/PMKID request is guest-only; a wrong KDE fails silently and looks exactly like a
 hardened AP. See [`docs/capture-failure-modes.md`](docs/capture-failure-modes.md).
 
+On macOS 14 or later with an MT7612U, the native backend needs no kext, no SIP change, no
+root, no VM and no USB passthrough; the mt76x2u driver and both firmware images are compiled
+into the panel. Local cracking uses hashcat from Homebrew (or a remote GPU over SSH). The
+side-by-side comparison with a Kali VM or live USB is at
+<https://www.salamacchine.it/apps/wifi-bandit/#comparison>.
+
+### Cracking options
+
+The offline crack is hashcat `-m 22000`, and the attack shape is explicit:
+
+```sh
+--attack 0                  # dictionary (default)
+--wordlist FILE             # first list
+--rules FILE                # -r; repeatable
+--attack 1 --wordlist FILE --wordlist2 FILE   # combinator
+--rule-left RULE --rule-right RULE             # -j / -k
+--attack 3 --mask MASK --increment             # mask
+```
+
+The panel keeps one shape per SSID. The same flags work on both backends. A curated
+wordlist page, grouped by language, with examples of combining lists and mutating them:
+<https://www.salamacchine.it/apps/wifi-bandit/#wordlists>.
+
 ## The panel (`rust/wifi-gui`)
 
 What the GUI does that the CLI does not:
@@ -89,8 +112,8 @@ What the GUI does that the CLI does not:
 ## Verify
 
 ```sh
-cd rust/wifi-audit && cargo test --offline    # 89 pass, 12 ignored (11 recordings, 1 adapter)
-cd rust/wifi-gui    && cargo test --offline    # 25 pass
+cd rust/wifi-audit && cargo test --offline    # 93 pass, 12 ignored (11 recordings, 1 adapter)
+cd rust/wifi-gui    && cargo test --offline    # 32 pass
 bash bin/test-save-out.sh                      # 17 assertions on the root capture-path gate
 ```
 

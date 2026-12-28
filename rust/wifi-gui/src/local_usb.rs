@@ -87,6 +87,22 @@ impl Check {
         }
     }
 
+    /// The adapter can actually be opened now. A missing card and a card held by another
+    /// driver both disable the radio buttons; they just say different things.
+    pub(super) fn ready(&self) -> bool {
+        matches!(self.status, Some((_, UsbStatus::Available)))
+    }
+
+    pub(super) fn status_text(&self) -> Option<(&str, bool)> {
+        match &self.status {
+            Some((_, UsbStatus::Available)) => Some(("MT7612U ready", true)),
+            Some((_, UsbStatus::Busy(message) | UsbStatus::Unavailable(message))) => {
+                Some((message.as_str(), false))
+            }
+            None => None,
+        }
+    }
+
     pub(super) fn show(&mut self, ui: &mut egui::Ui) {
         if let Some(rx) = &self.pending {
             match rx.try_recv() {
