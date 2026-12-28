@@ -1,6 +1,11 @@
 # WiFiBandit
 
-[wifi-bandit.github.io](https://wifi-bandit.github.io/) · [Developer docs](https://wifi-bandit.github.io/docs.html)
+[wifi-bandit.github.io](https://wifi-bandit.github.io/) · [Developer docs](https://wifi-bandit.github.io/docs.html) · [Download for macOS](https://github.com/wifi-bandit/wifi-bandit/releases/latest/download/WiFiBandit-latest.dmg)
+
+The macOS panel is distributed as a Developer ID-signed, notarized disk image for
+Apple silicon (macOS 14 or later). Builds for the CLI and the panel live in
+[Releases](https://github.com/wifi-bandit/wifi-bandit/releases); the complete
+source is this repository.
 
 A WPA2/WPA3 audit tool for **your own** wireless networks, on macOS or in a Kali VM.
 It surveys the air, tells you which attacks actually apply to a given access point, and
@@ -30,7 +35,12 @@ capture. Delete them when the engagement ends.
 ```sh
 cd rust/wifi-audit && cargo build --release      # CLI, macOS + Linux
 cd rust/wifi-gui    && cargo run --release       # macOS panel
+./rust/wifi-gui/package.sh                       # WiFiBandit.app and a signed DMG in dist/
 ```
+
+`package.sh` signs with `MACOS_SIGNING_IDENTITY` and notarizes when the
+`APPLE_API_*` variables (or a `NOTARY_PROFILE`) are set; see
+`rust/wifi-gui/packaging/release.env.example`.
 
 `wifi-audit` uses `libc` on all targets, `serde_json` on macOS and `cc` at build
 time. `wifi-gui` uses Rust edition 2024 and depends on `wifi-audit` by path.
