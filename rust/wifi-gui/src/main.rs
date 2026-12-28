@@ -46,6 +46,9 @@ mod interface;
 #[cfg(target_os = "macos")]
 mod local_usb;
 #[cfg(target_os = "macos")]
+mod updater;
+
+#[cfg(target_os = "macos")]
 use wifi_audit::live_survey;
 
 // ---------------------------------------------------------------- command building
@@ -733,6 +736,8 @@ struct App {
     #[cfg(target_os = "macos")]
     toolbar: Option<interface::Toolbar>,
     #[cfg(target_os = "macos")]
+    updater: Option<updater::Updater>,
+    #[cfg(target_os = "macos")]
     usb_check: local_usb::Check,
     #[cfg(target_os = "macos")]
     live_survey: Option<live_survey::Session>,
@@ -809,6 +814,8 @@ impl Default for App {
         let mut app = App {
             #[cfg(target_os = "macos")]
             toolbar: None,
+            #[cfg(target_os = "macos")]
+            updater: None,
             #[cfg(target_os = "macos")]
             usb_check: local_usb::Check::default(),
             #[cfg(target_os = "macos")]
@@ -1389,11 +1396,18 @@ fn main() -> eframe::Result {
         opts,
         Box::new(|cc| {
             interface::configure(&cc.egui_ctx);
-            Ok(Box::new(App {
+            let mut app = App {
                 #[cfg(target_os = "macos")]
                 toolbar: interface::Toolbar::install(cc),
                 ..App::default()
-            }))
+            };
+            // winit has built its default menu by the time eframe runs this,
+            // so the updater can put "Check for Updates…" in it.
+            #[cfg(target_os = "macos")]
+            {
+                app.updater = updater::Updater::install();
+            }
+            Ok(Box::new(app))
         }),
     )
 }

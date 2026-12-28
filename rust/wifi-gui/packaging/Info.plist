@@ -19,9 +19,9 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.1.0</string>
+	<string>0.1.2</string>
 	<key>CFBundleVersion</key>
-	<string>0.1.0</string>
+	<string>0.1.2</string>
 	<key>LSApplicationCategoryType</key>
 	<string>public.app-category.utilities</string>
 	<key>LSMinimumSystemVersion</key>
@@ -32,5 +32,13 @@
 	<string>NSApplication</string>
 	<key>NSHumanReadableCopyright</key>
 	<string>WiFiBandit is free software under the GNU GPL, version 3 or later. https://wifi-bandit.github.io</string>
+	<key>SUEnableAutomaticChecks</key>
+	<true/>
+	<key>SUFeedURL</key>
+	<string>https://wifi-bandit.github.io/appcast.xml</string>
+	<key>SUPublicEDKey</key>
+	<string>h1HmrJmaLDVxgkrMJSsf19PbO5mtBqjtMohY7pC3kyU=</string>
+	<key>SUVerifyUpdateBeforeExtraction</key>
+	<true/>
 </dict>
 </plist>

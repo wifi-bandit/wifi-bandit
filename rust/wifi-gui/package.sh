@@ -9,6 +9,10 @@
 #   WiFiBandit-latest.dmg     the same, for a stable download URL
 #   SHA256SUMS
 #
+# Sparkle.framework (pinned, unpacked into dist/sparkle/) travels inside the
+# app and is re-signed with it. That is what lets an installed copy update
+# itself from the appcast that packaging/appcast.sh writes.
+#
 #   rust/wifi-gui/package.sh                 build both architectures, sign, notarize, pack
 #   rust/wifi-gui/package.sh --arch arm64    Apple silicon only
 #   rust/wifi-gui/package.sh --arch x86_64   Intel only
@@ -37,6 +41,8 @@ NAME="WiFiBandit-$VERSION"
 DIST="$REPO/dist"
 APP="$DIST/WiFiBandit.app"
 DMG="$DIST/$NAME.dmg"
+# shellcheck source=packaging/sparkle.sh
+. "$ROOT/packaging/sparkle.sh"
 IDENTITY="${MACOS_SIGNING_IDENTITY:-}"
 KEYCHAIN_ARGS=()
 [ -n "${MACOS_SIGNING_KEYCHAIN:-}" ] && KEYCHAIN_ARGS=(--keychain "$MACOS_SIGNING_KEYCHAIN")
@@ -152,8 +158,34 @@ cp -R "$ROOT/../wifi-audit/radio/mt76/LICENSES" "$APP/Contents/Resources/License
 install -m 644 "$ROOT/../wifi-audit/radio/mt76/LICENSE" \
 	"$ROOT/../wifi-audit/radio/mt76/ORIGIN.md" "$APP/Contents/Resources/Licenses/firmware-and-driver/"
 
+say "Embed Sparkle $SPARKLE_VERSION"
+mkdir -p "$APP/Contents/Frameworks"
+# ditto, not cp: the framework's Versions/Current and top-level links are
+# symlinks and a sealed bundle keeps them.
+ditto "$(sparkle_dir)/Sparkle.framework" "$APP/Contents/Frameworks/Sparkle.framework"
+
 say "Sign (${IDENTITY:-ad hoc})"
-# Inside out: the CLI first, then the app that seals it.
+# Inside out. Sparkle's helpers are nested code that Hardened Runtime's library
+# validation compares against the app's Team ID, so they are signed with the
+# same identity; the framework is signed after its helpers and then sealed by
+# the app. Their own entitlements and identifiers are kept, as Xcode's
+# "Embed & Sign" does.
+FRAMEWORKS="$APP/Contents/Frameworks/Sparkle.framework"
+sign_nested() {
+	if [ -n "$IDENTITY" ]; then
+		codesign --force --sign "$IDENTITY" ${KEYCHAIN_ARGS[@]+"${KEYCHAIN_ARGS[@]}"} \
+			--options runtime --timestamp \
+			--preserve-metadata=entitlements,identifier "$@"
+	else
+		codesign --force --sign - --preserve-metadata=entitlements,identifier "$@"
+	fi
+}
+sign_nested "$FRAMEWORKS/Versions/B/XPCServices/Downloader.xpc"
+sign_nested "$FRAMEWORKS/Versions/B/XPCServices/Installer.xpc"
+sign_nested "$FRAMEWORKS/Versions/B/Updater.app"
+sign_nested "$FRAMEWORKS/Versions/B/Autoupdate"
+sign_nested "$FRAMEWORKS"
+# The CLI, then the app that seals both.
 sign "$APP/Contents/MacOS/wifi-audit"
 sign "$APP/Contents/MacOS/WiFiBandit"
 sign "$APP"
@@ -202,3 +234,8 @@ if [ "${#SUMS[@]}" -gt 0 ]; then
 fi
 say "Packed $VERSION"
 [ -f "$DIST/SHA256SUMS" ] && cat "$DIST/SHA256SUMS"
+if [ "$DMG_OUT" = 1 ]; then
+	printf '\nNext: upload %s to the v%s release, then run\n' "$NAME.dmg" "$VERSION"
+	printf '  rust/wifi-gui/packaging/appcast.sh\n'
+	printf 'and publish the appcast it writes with the website.\n'
+fi

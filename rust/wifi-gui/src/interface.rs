@@ -1321,6 +1321,66 @@ impl App {
             }
         }
     }
+    /// Settings > General > Updates. Sparkle only exists in the packaged app;
+    /// a development build says so instead of offering a button that cannot work.
+    #[cfg(target_os = "macos")]
+    fn updates(&self, ui: &mut Ui) {
+        let p = Palette::of(ui);
+        sheet(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(title("Updates", 20.0));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(format!("Version {}", super::updater::version()))
+                            .size(13.0)
+                            .color(p.secondary),
+                    );
+                });
+            });
+            ui.separator();
+            ui.add_space(5.0);
+            let Some(updater) = self.updater.as_ref() else {
+                ui.label(
+                    RichText::new(
+                        "Sparkle ships inside WiFiBandit.app. This build has no framework, \
+                         no Info.plist and no appcast, so it cannot update itself; \
+                         rust/wifi-gui/package.sh builds the app that can.",
+                    )
+                    .size(13.0)
+                    .color(p.secondary),
+                );
+                return;
+            };
+            setting_row(
+                ui,
+                "Automatic checks",
+                "Once a day, in the background. Sparkle asks before downloading an update.",
+                |ui, _| {
+                    let mut automatic = updater.automatically_checks_for_updates();
+                    if ui
+                        .checkbox(&mut automatic, "Check for updates automatically")
+                        .changed()
+                    {
+                        updater.set_automatically_checks_for_updates(automatic);
+                    }
+                    ui.add_space(4.0);
+                    let can_check = updater.can_check_for_updates();
+                    if ui
+                        .add_enabled(can_check, Button::new("Check for Updates…"))
+                        .clicked()
+                    {
+                        updater.check_for_updates();
+                    }
+                    if !can_check {
+                        // Sparkle checks outside egui; poll, so the button returns.
+                        ui.ctx()
+                            .request_repaint_after(std::time::Duration::from_millis(500));
+                    }
+                },
+            );
+        });
+    }
+
     fn settings(&mut self, ui: &mut Ui) {
         let p = Palette::of(ui);
         ui.label(
@@ -1387,6 +1447,8 @@ impl App {
             });
             #[cfg(target_os = "macos")]
             {
+                ui.add_space(12.0);
+                self.updates(ui);
                 ui.add_space(12.0);
                 sheet(ui, |ui| {
                     ui.label(title("Local USB diagnostics", 20.0));

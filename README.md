@@ -42,6 +42,27 @@ cd rust/wifi-gui    && cargo run --release       # macOS panel
 `APPLE_API_*` variables (or a `NOTARY_PROFILE`) are set; see
 `rust/wifi-gui/packaging/release.env.example`.
 
+## Updates
+
+The packaged panel updates itself with [Sparkle 2](https://sparkle-project.org).
+`package.sh` embeds and re-signs the framework (fetched once, checksum-pinned,
+into `dist/sparkle/`); `SUFeedURL` and the EdDSA public key are in
+`rust/wifi-gui/packaging/Info.plist`. A `cargo run` build has neither the
+framework nor the bundle, so it simply has no updater — Settings says so.
+
+An installed copy trusts only updates signed by the private half of that key,
+which lives in the login keychain under the account `wifi-bandit`
+(`<sparkle>/bin/generate_keys --account wifi-bandit`; back it up with `-x`).
+After uploading a release's DMG, sign the feed and publish it:
+
+```sh
+rust/wifi-gui/packaging/appcast.sh   # dist/updates/appcast.xml -> website/appcast.xml
+```
+
+The appcast is served from `https://wifi-bandit.github.io/appcast.xml` (the
+site repository), so it must be published with the site, and never hand-edited:
+re-run `appcast.sh` instead.
+
 `wifi-audit` uses `libc` on all targets, `serde_json` on macOS and `cc` at build
 time. `wifi-gui` uses Rust edition 2024 and depends on `wifi-audit` by path.
 Each binary has its own `Cargo.lock`. Offline builds require a local cache of
