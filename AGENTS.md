@@ -87,6 +87,9 @@ Only the packaged panel updates itself (Sparkle 2); the CLI and the Kali guest d
 - Backend and country are **environment variables, not flags**: `WIFI_AUDIT_BACKEND=guest|native`,
   `WIFI_AUDIT_COUNTRY=PL`, `UWIFI_BIN`, `UWIFI_FW_DIR`. Native is auto-selected on macOS when
   `uwifi` is found.
+- `WIFIBANDIT_DEMO=1` reports the card ready and fills the survey with fictional,
+  locally-administered networks instead of opening the radio — for screenshots and docs
+  without hardware. It changes nothing when unset. See `live_survey::demo_fill`.
 - The MT7612U is **single-owner**. `could not claim interface 0: Access denied` is another
   driver holding the card, not permissions — check `pgrep -fl mt76` (stop `mt76wland`; the
   `build/sim/` one does not count) or Kismet's server first.

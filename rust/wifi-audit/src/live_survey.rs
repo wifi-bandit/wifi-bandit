@@ -204,6 +204,9 @@ pub enum UsbStatus {
 }
 
 pub fn usb_status() -> UsbStatus {
+    if std::env::var_os("WIFIBANDIT_DEMO").is_some() {
+        return UsbStatus::Available;
+    }
     let mut error = [0; 512];
     match unsafe { survey_usb_status(error.as_mut_ptr(), error.len()) } {
         0 => UsbStatus::Available,
@@ -235,11 +238,42 @@ pub fn snapshot_for(duration: Duration) -> Result<Observations, String> {
     Ok(data.into_inner().unwrap())
 }
 
+/// Fictional observations for `WIFIBANDIT_DEMO`: screenshots and docs without a radio.
+/// Locally-administered BSSIDs (02:…) and invented names only — never real networks.
+fn demo_fill(data: &Mutex<Observations>) {
+    let now = Instant::now();
+    let ago = |s: u64| now.checked_sub(Duration::from_secs(s)).unwrap_or(now);
+    let net = |name: &str, channel: u16, signal: i32, clients: Option<u16>, seen: Instant| Network {
+        name: name.to_string(),
+        channel: Some(channel),
+        signal: Some(signal),
+        associated_stations: clients,
+        seen,
+    };
+    let mut obs = data.lock().unwrap();
+    obs.status = "Demonstration data \u{2014} no radio in use.";
+    obs.networks
+        .insert("02:00:00:00:00:01".into(), net("Rooftop", 6, -51, Some(3), ago(2)));
+    obs.networks
+        .insert("02:00:00:00:00:02".into(), net("Rooftop", 36, -63, Some(1), ago(4)));
+    obs.networks
+        .insert("02:00:00:00:00:11".into(), net("Garden", 11, -67, Some(0), ago(3)));
+    obs.networks
+        .insert("02:00:00:00:00:21".into(), net("", 44, -72, None, ago(9)));
+    obs.frequencies.insert(2437, ago(2));
+    obs.frequencies.insert(5180, ago(4));
+    obs.frequencies.insert(5220, ago(9));
+}
+
 fn run(
     data: &Mutex<Observations>,
     stop: &mpsc::Receiver<()>,
     duration: Option<Duration>,
 ) -> Result<(), String> {
+    if std::env::var_os("WIFIBANDIT_DEMO").is_some() {
+        demo_fill(data);
+        return listen(stop, duration, || Ok(()));
+    }
     static RADIO: Mutex<()> = Mutex::new(());
     let _lease = RADIO
         .try_lock()
@@ -295,6 +329,22 @@ fn listen(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn demo_fill_seeds_fictional_locally_administered_networks() {
+        let data = Mutex::new(Observations::default());
+        demo_fill(&data);
+        let obs = data.lock().unwrap();
+        assert_eq!(obs.networks.len(), 4, "the demo seeds four access points");
+        // Every demo BSSID is locally administered (02:…), never a real address.
+        assert!(obs.networks.keys().all(|b| b.starts_with("02:")));
+        let rooftop = &obs.networks["02:00:00:00:00:01"];
+        assert_eq!(rooftop.name, "Rooftop");
+        assert_eq!(rooftop.channel, Some(6));
+        assert_eq!(rooftop.signal, Some(-51));
+        assert_eq!(rooftop.associated_stations, Some(3));
+        // The last entry is a hidden network: present, but nameless.
+        assert_eq!(obs.networks["02:00:00:00:00:21"].name, "");
+    }
     fn frame(ies: &[u8]) -> Vec<u8> {
         let mut frame = vec![0; 36];
         frame[0] = 0x80;
